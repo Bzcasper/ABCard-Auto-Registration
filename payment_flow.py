@@ -120,22 +120,28 @@ class PaymentFlow:
 
         body = {
             "plan_name": plan.plan_name,
-            "team_plan_data": {
-                "workspace_name": plan.workspace_name,
-                "price_interval": plan.price_interval,
-                "seat_quantity": plan.seat_quantity,
-            },
             "billing_details": {
                 "country": billing.country,
                 "currency": billing.currency,
             },
-            "cancel_url": f"https://chatgpt.com/?promo_campaign={plan.promo_campaign_id}#team-pricing",
-            "promo_campaign": {
-                "promo_campaign_id": plan.promo_campaign_id,
-                "is_coupon_from_query_param": True,
-            },
             "checkout_ui_mode": "custom",
         }
+
+        # Add team_plan_data only for team plans
+        if plan.plan_name == "chatgptteamplan":
+            body["team_plan_data"] = {
+                "workspace_name": plan.workspace_name,
+                "price_interval": plan.price_interval,
+                "seat_quantity": plan.seat_quantity,
+            }
+            body["cancel_url"] = f"https://chatgpt.com/?promo_campaign={plan.promo_campaign_id}#team-pricing"
+
+        # Add promo campaign if specified
+        if plan.promo_campaign_id:
+            body["promo_campaign"] = {
+                "promo_campaign_id": plan.promo_campaign_id,
+                "is_coupon_from_query_param": True,
+            }
 
         resp = self.session.post(
             "https://chatgpt.com/backend-api/payments/checkout",
