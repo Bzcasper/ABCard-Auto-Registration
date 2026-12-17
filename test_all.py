@@ -951,5 +951,42 @@ class TestProxyPool(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestBrowserProxyAuth(unittest.TestCase):
+    """带认证的住宅代理：--proxy-server 不能内嵌凭据，需要拆出 host:port + page.authenticate"""
+
+    def test_proxy_endpoint_strips_credentials(self):
+        from browser_payment import proxy_endpoint
+        self.assertEqual(
+            proxy_endpoint("http://res-user-session-ab12:pa%40ss@gw1.example.com:8000"),
+            "http://gw1.example.com:8000",
+        )
+        self.assertEqual(proxy_endpoint("socks5://u:p@1.2.3.4:1080"), "socks5://1.2.3.4:1080")
+        self.assertEqual(proxy_endpoint("gw1.example.com:8000"), "http://gw1.example.com:8000")
+        self.assertEqual(proxy_endpoint(""), "")
+
+    def test_proxy_credentials_parsed(self):
+        from browser_payment import proxy_credentials
+        self.assertEqual(
+            proxy_credentials("http://res-user-session-ab12:pa%40ss@gw1.example.com:8000"),
+            {"username": "res-user-session-ab12", "password": "pa@ss"},
+        )
+        # 只有用户名没有密码
+        self.assertEqual(proxy_credentials("http://user@h:1"), {"username": "user", "password": ""})
+        # 无凭据 / 空值 → None（不需要 page.authenticate）
+        self.assertIsNone(proxy_credentials("http://h:1"))
+        self.assertIsNone(proxy_credentials(""))
+        self.assertIsNone(proxy_credentials(None))
+
+    def test_authenticated_proxy_is_split_consistently(self):
+        from browser_payment import proxy_credentials, proxy_endpoint
+        url = "http://u-session-1234:pw@gw.example.com:8000"
+        endpoint = proxy_endpoint(url)
+        creds = proxy_credentials(url)
+        self.assertNotIn("@", endpoint)
+        self.assertNotIn("pw", endpoint)
+        self.assertEqual(endpoint, "http://gw.example.com:8000")
+        self.assertEqual(creds, {"username": "u-session-1234", "password": "pw"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

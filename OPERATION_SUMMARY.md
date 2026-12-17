@@ -131,12 +131,12 @@ pip install curl_cffi PyJWT requests
 {
   "mail": {
     "worker_domain": "https://mail.trapmoney.dpdns.org",
-    "admin_token": "trapgod_2026_admin",
+    "admin_token": "<ADMIN_TOKEN>",
     "email_domain": "trapmoney.dpdns.org"
   },
   "card": {
-    "number": "4985032230197059",
-    "cvc": "783",
+    "number": "**** **** **** 7059",
+    "cvc": "<CVC>",
     "exp_month": "09",
     "exp_year": "29"
   },

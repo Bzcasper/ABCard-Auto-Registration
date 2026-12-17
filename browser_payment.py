@@ -30,6 +30,44 @@ logger = logging.getLogger(__name__)
 _UA = user_agent_for(DEFAULT_IMPERSONATE)
 
 
+def proxy_endpoint(proxy_url: str) -> str:
+    """把 http://user:pass@host:port 转成 Chrome --proxy-server 能用的 http://host:port（不含凭据）。"""
+    if not proxy_url:
+        return ""
+    raw = str(proxy_url).strip()
+    scheme, sep, rest = raw.partition("://")
+    if not sep:
+        scheme, rest = "http", raw
+    hostport = rest.rsplit("@", 1)[-1]
+    return f"{scheme}://{hostport}"
+
+
+def proxy_credentials(proxy_url: str) -> Optional[dict]:
+    """
+    从代理 URL 里解析用户名 / 密码，供 Playwright ``page.authenticate`` 使用。
+    Chrome 的 --proxy-server 不接受内嵌凭据，带认证的住宅代理必须走这一层。
+    """
+    if not proxy_url:
+        return None
+    raw = str(proxy_url).strip()
+    _, sep, rest = raw.partition("://")
+    if not sep:
+        rest = raw
+    if "@" not in rest:
+        return None
+    userinfo, hostport = rest.rsplit("@", 1)
+    if not userinfo or not hostport:
+        return None
+    if ":" in userinfo:
+        username, password = userinfo.split(":", 1)
+    else:
+        username, password = userinfo, ""
+    if not username:
+        return None
+    from urllib.parse import unquote
+    return {"username": unquote(username), "password": unquote(password)}
+
+
 class BrowserPayment:
     """用真实浏览器 + Stripe.js 执行完整支付流程"""
 
@@ -227,7 +265,7 @@ class BrowserPayment:
             else:
                 chrome_args.append("--disable-gpu")
             if self.proxy:
-                chrome_args.append(f"--proxy-server={self.proxy}")
+                chrome_args.append(f"--proxy-server={proxy_endpoint(self.proxy)}")
             if self.headless:
                 chrome_args.append("--headless=new")
             chrome_args.append("about:blank")
@@ -259,6 +297,12 @@ class BrowserPayment:
                 context = browser.contexts[0]
                 page = context.new_page()
                 page.set_default_timeout(timeout * 1000)
+
+                # 带认证的住宅代理：Chrome --proxy-server 不接受凭据，需要 Playwright 层认证
+                _creds = proxy_credentials(self.proxy)
+                if _creds:
+                    page.authenticate(credentials=_creds)
+                    logger.info(f"[Browser] 已为代理配置认证 (user={_creds['username'][:12]})")
 
                 # 如果 headless, 通过 CDP 覆盖 User-Agent 和其他标记
                 if self.headless:
@@ -1330,7 +1374,7 @@ class BrowserPayment:
             if self.headless:
                 chrome_args.append("--headless=new")
             if self.proxy:
-                chrome_args.append(f"--proxy-server={self.proxy}")
+                chrome_args.append(f"--proxy-server={proxy_endpoint(self.proxy)}")
             chrome_args.append("about:blank")
 
             logger.info(f"[Checkout] 启动 Chrome (CDP port={cdp_port})...")
@@ -1393,6 +1437,12 @@ class BrowserPayment:
 
                 page = context.new_page()
                 page.set_default_timeout(timeout * 1000)
+
+                # 带认证的住宅代理：Chrome --proxy-server 不接受凭据，需要 Playwright 层认证
+                _creds = proxy_credentials(self.proxy)
+                if _creds:
+                    page.authenticate(credentials=_creds)
+                    logger.info(f"[Checkout] 已为代理配置认证 (user={_creds['username'][:12]})")
 
                 # Step 1: 先访问 chatgpt.com 通过 Cloudflare
                 logger.info("[Checkout] 通过 Cloudflare...")

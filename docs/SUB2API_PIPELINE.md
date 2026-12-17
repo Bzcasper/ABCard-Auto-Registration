@@ -109,7 +109,7 @@ py -3 sub2api_export.py --include-unreviewed   # 需要时导出全部
 | Stripe 代理不一致 | 结账走直连而注册走代理 → IP 跳变 | **已修**：`PaymentFlow._stripe_proxy` 默认继承 `config.proxy` | `payment_flow.py` |
 | 支付成功假阳性 | 支付接口返回成功但订阅未生效 | **已修**：`subscription_check.py` 三态校验（verified / not_active / unknown）并写入 history 与账号文件 | `subscription_check.py`、`main.py`、`ui.py` |
 | 临时错误直接失败 | 429/5xx 一次就废号 | **已修**：`_TRANSIENT_STATUS` + 有限重试 `_post_with_retries` | `auth_flow.py` |
-| 代理带认证但浏览器未认证 | Playwright 走 `--proxy-server` 无凭据 → 失败 | **未修（已知）**：`browser_payment.py` 未调用 `page.authenticate` | 待补 |
+| 代理带认证但浏览器未认证 | Playwright 走 `--proxy-server` 无凭据 → 失败 | **已修**：`browser_payment.proxy_endpoint()` 去掉凭据只留 `scheme://host:port`，`proxy_credentials()` 解析出账号密码后调用 `page.authenticate(credentials=...)`（两条浏览器路径都覆盖），有单测 | `browser_payment.py`、`test_all.py::TestBrowserProxyAuth` |
 | 未审核账号直接进号池 | 坏号污染号池、拖累反代 | **已修**：人工核对门禁（默认只导出 approved） | `review.py`、`sub2api_export.py` |
 | 号池不可观测 | 不知道哪个 IP 带了几个号、token 何时到期 | **已修**：号池检查页 + 代理列默认可见 | `AccountPoolInspector.vue` |
 | token 过期不续期 | accessToken-only 导入后到期即 401 | **机制已备**：`token_manager.py --refresh-all` 后重新导出覆盖 | `token_manager.py` |
@@ -138,7 +138,7 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
-| ABCard 单测 | `py -3 test_all.py` | `Ran 65 tests ... OK` |
+| ABCard 单测 | `py -3 test_all.py` | `Ran 68 tests ... OK` |
 | ABCard 语法 | `py -3 -m py_compile (Get-ChildItem -Filter *.py)` | 通过 |
 | 全链条模拟 | `py -3 simulate_pipeline.py` | 4 步全 PASS，退出码 0 |
 | Sub2API 导入校验 | `go test ./internal/handler/admin -run TestABCardImport -count=1 -v` | `PASS`（含反向用例） |
@@ -150,7 +150,7 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 
 1. **邮箱来源**：CF Worker 临时邮箱（`mail.worker_domain` + `admin_token`）还是自有域名邮箱列表？
 2. **真实端到端**：缺 CF Worker 凭据与可用的银行卡，真实注册 + 支付尚未跑通；`/backend-api/me` 的真实订阅字段结构未实测（校验器对未知结构返回 `unknown`，不会误判为成功）。
-3. **`OPERATION_SUMMARY.md` 明文凭据**：卡号 `4985032230197059`、CVC `783`、`admin_token: trapgod_2026_admin` 仍未脱敏。
-4. **`browser_payment.py` 未 `page.authenticate`**：带认证的住宅代理走浏览器支付路径会失败。
+3. **`OPERATION_SUMMARY.md` 明文凭据**：已脱敏为占位符（卡号 → `**** **** **** 7059`，CVC → `<CVC>`，`admin_token` → `<ADMIN_TOKEN>`）；真实值请以本地 `config.json` 为准（该文件未纳入版本控制）。
+4. **真实端到端注册 / 支付**：`/backend-api/me` 的真实订阅字段结构仍未实测（校验器对未知结构返回 `unknown`）。
 5. **Docker daemon 未运行**：未能真实启动 Sub2API（Postgres + Redis）做 HTTP 层导入回放，目前用 Sub2API 自身 Go 校验函数 + 前端构建替代。
 6. **本地提交未 push**：ABCard 分支 `fix/stability-and-ban-safety`（4 个提交）；Sub2API 分支 `feat/account-pool-inspector`（1 个提交）。
