@@ -40,7 +40,8 @@
     "sticky_session": true,
     "cooldown_seconds": 0,
     "reset_on_exhausted": false,
-    "state_file": "outputs/proxy_usage.json"
+    "state_file": "outputs/proxy_usage.json",
+    "binding_file": "outputs/account_ip_map.json"
   },
   "session_token": null,
   "access_token": null,

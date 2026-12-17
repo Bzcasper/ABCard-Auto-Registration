@@ -65,6 +65,8 @@ class ProxyPoolConfig:
     # 所有 IP 都用满后：True = 重置计数重新轮转，False = 停止并返回 None
     reset_on_exhausted: bool = False
     state_file: str = "outputs/proxy_usage.json"
+    # 账号 ↔ 住宅 IP 固定绑定表（同一账号永远走同一出口 IP）
+    binding_file: str = "outputs/account_ip_map.json"
 
 
 @dataclass

@@ -225,6 +225,15 @@ class TokenManager:
             raise ValueError(f"[{creds.email}] Cannot refresh without session_token")
         
         logger.info(f"[{creds.email}] Refreshing access_token...")
+        if proxy is None:
+            # 默认使用该账号绑定的住宅 IP（与注册时同一出口 IP）
+            try:
+                from proxy_pool import bound_proxy_for
+                proxy = bound_proxy_for(creds.email)
+                if proxy:
+                    logger.info(f"[{creds.email}] 使用绑定的住宅 IP 刷新 token")
+            except Exception:
+                proxy = None
         
         session = create_http_session(proxy=proxy)
         

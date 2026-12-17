@@ -101,6 +101,43 @@ cp config.example.json config.json
   - 用量记录在 `outputs/proxy_usage.json`，重启后继续累计；`python3 proxy_pool.py` 查看，`python3 proxy_pool.py --reset` 清零。
   - 批量注册：`python3 main.py -c config.json --count 10 --delay 20`（每个 IP 用满即换，池子用满则停止）。
 
+## 产出物（每个账号）
+
+一次「注册 + 支付」成功后，`outputs/` 下会产出：
+
+| 文件 | 内容 |
+|------|------|
+| `credentials_<ts>.json` | 该账号凭证：`email` / `session_token` / `access_token` / `device_id` |
+| `all_accounts.json` | 主账号表（按 email upsert，供 `token_manager.py` 使用），支付后附带 `subscription` / `plan` |
+| `accounts.csv` | 账号摘要（token 截断显示） |
+| `history.csv` | 每次运行一行：状态、checkout session、支付状态、`subscription_state`、错误、明细文件 |
+| `success_<ts>.json` / `failed_<ts>.json` | 完整流程明细（auth + payment + subscription） |
+| `proxy_usage.json` | 住宅 IP 用量（每个 IP 已用几个账号名额） |
+| `account_ip_map.json` | **账号 ↔ 住宅 IP 固定绑定**（email → 代理 URL / session） |
+| `sub2api_import.json` | 可直接导入 Sub2API 的账号池数据（见下） |
+
+## 对接 Sub2API（账号池）
+
+[Sub2API](https://github.com/Wei-Shaw/sub2api) 用「账号 + 代理」做池子，字段来自其
+`backend/internal/handler/admin/account_data.go`。本仓库提供导出脚本：
+
+```bash
+python3 sub2api_export.py            # 读 outputs/all_accounts.json + account_ip_map.json
+# → outputs/sub2api_import.json（Sub2API 后台「账号管理 → 导入数据」直接上传）
+```
+
+- 每个账号固定绑定注册时那张住宅 IP（`account_ip_map.json`），导出时写入为独立的
+  `proxies[]` 记录（`proxy_key = protocol|host|port|username|password`）并由
+  `accounts[].proxy_key` 引用 → Sub2API 里天然就是「每个住宅 IP 固定带这几个账号」。
+- 账号写入 `platform=openai` / `type=oauth`，`credentials` 含 `access_token`、`email`、
+  `plan_type`、`expires_at`、`chatgpt_account_id`；`extra` 里附带 `abc_session_token` /
+  `abc_device_id`。
+- ABCard 没有 OAuth `refresh_token`（Sub2API 允许 accessToken-only 导入），续期方式：
+  `python3 token_manager.py --refresh-all`（默认走该账号绑定的住宅 IP）刷新 `access_token` 后，
+  重新跑 `sub2api_export.py` 并再次导入即可覆盖更新。
+- 若使用 `sub2api-state-kit` 之类的 STATE 票据插件：账号的业务出口就是导出里的 `proxy_key`，
+  与注册时同一出口 IP，复验最容易过；动态池只用于采票，不需要和业务出口一致。
+
 ## 快速开始
 
 ### 1. 安装依赖

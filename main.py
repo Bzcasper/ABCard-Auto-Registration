@@ -118,6 +118,14 @@ def run_full_flow(config: Config, skip_register: bool = False):
         subscription = payment_flow.verify_subscription()
         final_result["subscription"] = subscription
     subscription_state = subscription.get("state", "") if subscription else ""
+    if subscription_state:
+        # 把订阅/套餐写回主账号文件，导出 Sub2API 时可直接带上 plan
+        store.upsert_master_credentials({
+            **auth_result.to_dict(),
+            "subscription": subscription,
+            "subscription_state": subscription_state,
+            "plan": subscription.get("plan", "") or "",
+        })
 
     # ── 保存结果 ──
     prefix = "success" if payment_result.success else "failed"
@@ -181,9 +189,11 @@ def run_batch(config: Config, count: int = 1, skip_register: bool = False, delay
             )
 
         account_created = False
+        account_email = ""
         try:
             result = run_full_flow(cfg, skip_register=skip_register)
-            account_created = bool((result.get("auth") or {}).get("email"))
+            account_email = (result.get("auth") or {}).get("email") or ""
+            account_created = bool(account_email)
             results.append(result)
         except Exception as e:
             logger.exception(f"[{i + 1}/{count}] 账号流程异常: {e}")
@@ -191,7 +201,10 @@ def run_batch(config: Config, count: int = 1, skip_register: bool = False, delay
             if lease is not None:
                 # 该 IP 上确实建出了账号 → 占用名额；否则统计失败并把名额退回
                 pool.report(lease, success=account_created)
-                if not account_created:
+                if account_created:
+                    # 账号 ↔ 住宅 IP 固定绑定：以后这个账号永远走同一个出口 IP
+                    pool.bind(account_email, lease)
+                else:
                     pool.refund(lease)
 
         if i + 1 < max(1, int(count)) and delay > 0:
@@ -199,6 +212,16 @@ def run_batch(config: Config, count: int = 1, skip_register: bool = False, delay
             time.sleep(delay)
 
     if pool is not None:
+        try:
+            from sub2api_export import export_sub2api
+            _out_dir = os.path.dirname(pool.binding_file) or "outputs"
+            export_sub2api(
+                accounts_file=os.path.join(_out_dir, "all_accounts.json"),
+                binding_file=pool.binding_file,
+                out_file=os.path.join(_out_dir, "sub2api_import.json"),
+            )
+        except Exception as e:
+            logger.warning(f"导出 Sub2API 导入文件失败: {e}")
         logger.info(pool.summary())
     return results
 

@@ -434,6 +434,187 @@ class TestHistoryMigration(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestAccountIpBinding(unittest.TestCase):
+    """账号 ↔ 住宅 IP 固定绑定"""
+
+    def _pool(self, tmp, **kw):
+        from config import ProxyPoolConfig
+        from proxy_pool import ProxyPool
+        kw.setdefault("proxies", ["http://u:p@gw1.example.com:8000", "http://u:p@gw2.example.com:8000"])
+        kw.setdefault("file", "")
+        kw.setdefault("max_accounts_per_ip", 2)
+        cfg = ProxyPoolConfig(
+            enabled=True,
+            state_file=os.path.join(tmp, "usage.json"),
+            binding_file=os.path.join(tmp, "account_ip_map.json"),
+            **kw,
+        )
+        return ProxyPool(cfg)
+
+    def test_bind_persists_and_keeps_first(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp)
+            l1 = pool.acquire()
+            rec = pool.bind("A@X.com", l1)
+            self.assertEqual(rec["proxy_key"], l1.key)
+            self.assertEqual(rec["proxy"], l1.url)
+            # 已绑定账号再次绑定到另一张 IP：默认保持原绑定
+            l2 = pool.acquire()
+            rec2 = pool.bind("a@x.com", l2)
+            self.assertEqual(rec2["proxy_key"], l1.key)
+            # rebind=True 才改绑
+            rec3 = pool.bind("a@x.com", l2, rebind=True)
+            self.assertEqual(rec3["proxy_key"], l2.key)
+            # 新实例（重启）仍读得到
+            pool2 = self._pool(tmp)
+            self.assertEqual(pool2.binding_for("a@x.com")["proxy_key"], l2.key)
+            self.assertIn("a@x.com", pool2.accounts_on(l2.key))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_lease_for_account_reuses_proxy(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, session_username_template="{username}-session-{session}")
+            l1 = pool.acquire(account_id="b@x.com")
+            pool.bind("b@x.com", l1)
+            again = pool.lease_for_account("B@X.com")
+            self.assertIsNotNone(again)
+            self.assertEqual(again.url, l1.url)
+            self.assertEqual(again.session, l1.session)
+            self.assertIsNone(pool.lease_for_account("nobody@x.com"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bound_proxy_for_reads_binding_file(self):
+        import shutil
+        import tempfile
+        from proxy_pool import bound_proxy_for
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, session_username_template="{username}-session-{session}")
+            lease = pool.acquire(account_id="c@x.com")
+            pool.bind("c@x.com", lease)
+            self.assertEqual(bound_proxy_for("c@x.com", pool.binding_file), lease.url)
+            self.assertEqual(bound_proxy_for("C@X.COM", pool.binding_file), lease.url)
+            self.assertIsNone(bound_proxy_for("nobody@x.com", pool.binding_file))
+            self.assertIsNone(bound_proxy_for("c@x.com", os.path.join(tmp, "missing.json")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestSub2ApiExport(unittest.TestCase):
+    """导出 Sub2API 可导入的账号池数据"""
+
+    def _jwt(self, plan="plus", account_id="acc_1", exp=4102444800):
+        import jwt
+        return jwt.encode(
+            {
+                "exp": exp,
+                "https://api.openai.com/auth": {
+                    "chatgpt_plan_type": plan,
+                    "chatgpt_account_id": account_id,
+                },
+            },
+            "secret",
+            algorithm="HS256",
+        )
+
+    def test_parse_proxy_url_and_key(self):
+        from sub2api_export import parse_proxy_url, build_proxy_key
+        p = parse_proxy_url("http://user-session-ab12:pa%40ss@gw.example.com:8000")
+        self.assertEqual(p["protocol"], "http")
+        self.assertEqual(p["host"], "gw.example.com")
+        self.assertEqual(p["port"], 8000)
+        self.assertEqual(p["username"], "user-session-ab12")
+        self.assertEqual(p["password"], "pa@ss")
+        self.assertEqual(build_proxy_key(p), "http|gw.example.com|8000|user-session-ab12|pa@ss")
+        self.assertIsNone(parse_proxy_url(""))
+        self.assertEqual(parse_proxy_url("socks5h://u:p@h:1080")["protocol"], "socks5")
+
+    def test_build_payload_links_account_to_proxy(self):
+        from sub2api_export import build_sub2api_payload
+        at = self._jwt()
+        accounts = [{"email": "u1@x.com", "access_token": at, "session_token": "st1", "device_id": "d1"}]
+        bindings = {"u1@x.com": {
+            "proxy": "http://user-session-ab12:pass@gw.example.com:8000",
+            "label": "http://user:***@gw.example.com:8000",
+            "session": "ab12",
+        }}
+        payload = build_sub2api_payload(accounts, bindings)
+        data = payload["data"]
+        self.assertEqual(data["type"], "sub2api-data")
+        self.assertEqual(len(data["accounts"]), 1)
+        self.assertEqual(len(data["proxies"]), 1)
+        acc = data["accounts"][0]
+        self.assertEqual(acc["name"], "u1@x.com")
+        self.assertEqual(acc["platform"], "openai")
+        self.assertEqual(acc["type"], "oauth")
+        self.assertEqual(acc["credentials"]["access_token"], at)
+        self.assertEqual(acc["credentials"]["plan_type"], "plus")
+        self.assertEqual(acc["credentials"]["chatgpt_account_id"], "acc_1")
+        self.assertIn("expires_at", acc["credentials"])
+        self.assertEqual(acc["extra"]["abc_session_token"], "st1")
+        # 账号通过 proxy_key 绑定到对应住宅代理
+        self.assertEqual(acc["proxy_key"], data["proxies"][0]["proxy_key"])
+        self.assertEqual(data["proxies"][0]["username"], "user-session-ab12")
+
+    def test_payload_dedupes_proxies_and_skips_incomplete(self):
+        from sub2api_export import build_sub2api_payload
+        at = self._jwt()
+        proxy = "http://user-session-ab12:pass@gw.example.com:8000"
+        accounts = [
+            {"email": "u1@x.com", "access_token": at},
+            {"email": "u2@x.com", "access_token": at},
+            {"email": "no-token@x.com", "access_token": ""},
+            {"access_token": at},
+        ]
+        bindings = {e: {"proxy": proxy, "session": "ab12"} for e in ("u1@x.com", "u2@x.com")}
+        data = build_sub2api_payload(accounts, bindings)["data"]
+        self.assertEqual(len(data["accounts"]), 2)
+        self.assertEqual(len(data["proxies"]), 1)  # 同一代理只写一条
+        self.assertTrue(all(a["proxy_key"] == data["proxies"][0]["proxy_key"] for a in data["accounts"]))
+
+    def test_export_sub2api_writes_file(self):
+        import shutil
+        import tempfile
+        from sub2api_export import export_sub2api
+        tmp = tempfile.mkdtemp()
+        try:
+            acc_file = os.path.join(tmp, "all_accounts.json")
+            bind_file = os.path.join(tmp, "account_ip_map.json")
+            out = os.path.join(tmp, "sub2api_import.json")
+            at = self._jwt(plan="team")
+            with open(acc_file, "w", encoding="utf-8") as f:
+                json.dump({"accounts": [{"email": "u1@x.com", "access_token": at,
+                                         "subscription": {"state": "verified", "plan": "team"}}]}, f)
+            with open(bind_file, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "accounts": {"u1@x.com": {
+                    "proxy": "http://u-s:pass@gw:8000", "label": "http://u:***@gw:8000", "session": "s"}}}, f)
+            path = export_sub2api(acc_file, bind_file, out)
+            self.assertEqual(path, out)
+            with open(out, encoding="utf-8") as f:
+                data = json.load(f)["data"]
+            self.assertEqual(len(data["accounts"]), 1)
+            self.assertEqual(data["accounts"][0]["credentials"]["plan_type"], "team")
+            self.assertEqual(data["proxies"][0]["host"], "gw")
+            self.assertEqual(data["proxies"][0]["port"], 8000)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_plan_fallback_from_jwt(self):
+        from sub2api_export import plan_from_access_token, expires_at_from_access_token
+        at = self._jwt(plan="plus", exp=4102444800)
+        self.assertEqual(plan_from_access_token(at), "plus")
+        self.assertTrue(expires_at_from_access_token(at).startswith("2100-"))
+        self.assertEqual(plan_from_access_token("not-a-jwt"), "")
+
+
 class TestProxyPool(unittest.TestCase):
     """住宅 IP 池：每 IP 账号上限 + 自动切换 + 持久化"""
 

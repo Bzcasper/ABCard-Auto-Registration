@@ -1046,7 +1046,9 @@ def _run_flow_thread(rd, cs):
     finally:
         if pool is not None and lease is not None:
             pool.report(lease, success=bool(rd.get("email")))
-            if not rd.get("email"):
+            if rd.get("email"):
+                pool.bind(rd["email"], lease)
+            else:
                 pool.refund(lease)
         rd["_done"] = True
 

@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_STATE_FILE = "outputs/proxy_usage.json"
 DEFAULT_PROXIES_FILE = "proxies.txt"
 DEFAULT_MAX_ACCOUNTS_PER_IP = 5
+DEFAULT_BINDING_FILE = "outputs/account_ip_map.json"
 
 
 # ── 工具函数 ──────────────────────────────────────────────────────────
@@ -125,6 +126,25 @@ class _Entry:
     @property
     def key(self) -> str:
         return proxy_key(self.url)
+
+
+def bound_proxy_for(account_id: str, binding_file: Optional[str] = None) -> Optional[str]:
+    """
+    查询某账号已绑定的出口代理（含 session 串）。供 token 刷新 / 账号池复用。
+    绑定文件默认 outputs/account_ip_map.json，可用环境变量 ABC_ACCOUNT_IP_MAP 覆盖。
+    """
+    if not account_id:
+        return None
+    path = binding_file or os.environ.get("ABC_ACCOUNT_IP_MAP") or DEFAULT_BINDING_FILE
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        rec = (data.get("accounts") or {}).get(str(account_id).strip().lower())
+        return (rec or {}).get("proxy") or None
+    except Exception:
+        return None
 
 
 @dataclass
@@ -231,6 +251,8 @@ class ProxyPool:
         self.state_file = state_file or getattr(pool_cfg, "state_file", None) or DEFAULT_STATE_FILE
         self.max_accounts = int(getattr(pool_cfg, "max_accounts_per_ip", 0) or DEFAULT_MAX_ACCOUNTS_PER_IP)
         self._state = self._load_state()
+        self.binding_file = getattr(pool_cfg, "binding_file", None) or DEFAULT_BINDING_FILE
+        self._bindings = self._load_bindings()
         self._cursor = 0
 
     # ── 构造 ──
@@ -444,6 +466,87 @@ class ProxyPool:
         self._state = {"version": 1, "proxies": {}}
         self._cursor = 0
         self._save_state()
+
+    # ── 账号 ↔ 住宅 IP 固定绑定 ──
+    def _load_bindings(self) -> dict:
+        data = {}
+        if self.binding_file and os.path.exists(self.binding_file):
+            try:
+                with open(self.binding_file, "r", encoding="utf-8") as f:
+                    data = json.load(f) or {}
+            except Exception as e:
+                logger.warning(f"读取账号-IP 绑定文件失败（按空处理）: {e}")
+                data = {}
+        if not isinstance(data, dict) or "accounts" not in data:
+            data = {"version": 1, "accounts": {}}
+        data.setdefault("accounts", {})
+        return data
+
+    def _save_bindings(self):
+        if not self.binding_file:
+            return
+        try:
+            d = os.path.dirname(os.path.abspath(self.binding_file))
+            os.makedirs(d, exist_ok=True)
+            tmp = self.binding_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._bindings, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.binding_file)
+        except Exception as e:
+            logger.warning(f"写入账号-IP 绑定文件失败: {e}")
+
+    def bind(self, account_id: str, lease: ProxyLease, rebind: bool = False) -> dict:
+        """
+        把账号固定绑定到某张住宅 IP 的 session 上。
+        默认保持首次绑定（同一账号永远走同一出口 IP）；rebind=True 才改绑。
+        """
+        if not account_id or lease is None:
+            return {}
+        key = str(account_id).strip().lower()
+        accounts = self._bindings.setdefault("accounts", {})
+        now = datetime.now(timezone.utc).isoformat()
+        existing = accounts.get(key)
+        if existing and existing.get("proxy_key") != lease.key and not rebind:
+            logger.info(f"账号 {key} 已绑定 {existing.get('label')}，保持原绑定")
+            return existing
+        rec = {
+            "proxy_key": lease.key,
+            "label": lease.label,
+            "proxy": lease.url,
+            "session": lease.session,
+            "bound_at": (existing or {}).get("bound_at") or now,
+            "updated_at": now,
+        }
+        accounts[key] = rec
+        self._bindings["updated_at"] = now
+        self._save_bindings()
+        logger.info(f"账号 {key} 固定绑定住宅 IP: {lease.label}" + (f" (session={lease.session})" if lease.session else ""))
+        return rec
+
+    def binding_for(self, account_id: str) -> Optional[dict]:
+        """查询账号当前绑定的 IP 记录。"""
+        return (self._bindings.get("accounts") or {}).get(str(account_id).strip().lower())
+
+    def accounts_on(self, key: str) -> list:
+        """某张 IP（proxy_key）上固定了哪些账号。"""
+        return [acc for acc, rec in (self._bindings.get("accounts") or {}).items()
+                if rec.get("proxy_key") == key]
+
+    def lease_for_account(self, account_id: str) -> Optional[ProxyLease]:
+        """已有账号复用原出口 IP 的租约（不额外占用名额）。"""
+        rec = self.binding_for(account_id)
+        if not rec or not rec.get("proxy"):
+            return None
+        entry = next((e for e in self.entries if e.key == rec.get("proxy_key")), None)
+        return ProxyLease(
+            url=rec["proxy"],
+            key=rec.get("proxy_key", ""),
+            label=rec.get("label") or mask_proxy(rec["proxy"]),
+            index=entry.index if entry else -1,
+            session=rec.get("session", ""),
+            used_before=max(0, self.used(entry) - 1) if entry else 0,
+            max_accounts=entry.max_accounts if entry else self.max_accounts,
+        )
 
 # ── CLI：查看 / 重置代理池状态 ────────────────────────────────────────
 
