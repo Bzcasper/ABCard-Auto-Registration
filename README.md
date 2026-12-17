@@ -138,6 +138,32 @@ python3 sub2api_export.py            # 读 outputs/all_accounts.json + account_i
 - 若使用 `sub2api-state-kit` 之类的 STATE 票据插件：账号的业务出口就是导出里的 `proxy_key`，
   与注册时同一出口 IP，复验最容易过；动态池只用于采票，不需要和业务出口一致。
 
+### 人工核对（上传前门禁）
+
+注册/支付产出的账号默认先进入待核对队列，**只有人工 approve 的账号才会被导出**：
+
+```bash
+python3 review.py sync                              # 新账号入队（pending）
+python3 review.py list                              # 查看待核对账号
+python3 review.py approve a@b.com --reviewer 张三 --note "订阅 verified"
+python3 review.py reject  c@d.com --reviewer 张三 --note "邮箱可疑"
+python3 review.py status                            # 队列统计
+python3 sub2api_export.py                           # 默认只导出 approved
+python3 sub2api_export.py --include-unreviewed      # 需要时导出全部
+```
+
+核对人 / 核对时间会写进导出账号的 `extra.abc_reviewed_by` / `extra.abc_reviewed_at`。
+
+### 全链条模拟验证
+
+```bash
+python3 simulate_pipeline.py          # 注册(mock) → 凭证+IP绑定 → 人工核对 → 导出 → Sub2API Go 校验 → 报告
+python3 simulate_pipeline.py --skip-go
+```
+
+产物在 `outputs/simulation/`（含 `pipeline_report.md`）。完整研究记录、Sub2API 字段说明、
+号池页面改造与封号风险清单见 [docs/SUB2API_PIPELINE.md](docs/SUB2API_PIPELINE.md)。
+
 ## 快速开始
 
 ### 1. 安装依赖
