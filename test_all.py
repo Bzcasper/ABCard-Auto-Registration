@@ -583,25 +583,33 @@ class TestSub2ApiExport(unittest.TestCase):
     def test_export_sub2api_writes_file(self):
         import shutil
         import tempfile
+        from review import approve, enqueue_accounts, save_queue
         from sub2api_export import export_sub2api
         tmp = tempfile.mkdtemp()
         try:
             acc_file = os.path.join(tmp, "all_accounts.json")
             bind_file = os.path.join(tmp, "account_ip_map.json")
             out = os.path.join(tmp, "sub2api_import.json")
+            queue_file = os.path.join(tmp, "review_queue.json")
             at = self._jwt(plan="team")
+            account = {"email": "u1@x.com", "access_token": at,
+                       "subscription": {"state": "verified", "plan": "team"}}
             with open(acc_file, "w", encoding="utf-8") as f:
-                json.dump({"accounts": [{"email": "u1@x.com", "access_token": at,
-                                         "subscription": {"state": "verified", "plan": "team"}}]}, f)
+                json.dump({"accounts": [account]}, f)
             with open(bind_file, "w", encoding="utf-8") as f:
                 json.dump({"version": 1, "accounts": {"u1@x.com": {
                     "proxy": "http://u-s:pass@gw:8000", "label": "http://u:***@gw:8000", "session": "s"}}}, f)
-            path = export_sub2api(acc_file, bind_file, out)
+            # 人工核对通过后才允许导出
+            q = enqueue_accounts([account])
+            approve(q, "u1@x.com", "张三", "订阅已验证")
+            save_queue(q, queue_file)
+            path = export_sub2api(acc_file, bind_file, out, review_file=queue_file)
             self.assertEqual(path, out)
             with open(out, encoding="utf-8") as f:
                 data = json.load(f)["data"]
             self.assertEqual(len(data["accounts"]), 1)
             self.assertEqual(data["accounts"][0]["credentials"]["plan_type"], "team")
+            self.assertEqual(data["accounts"][0]["extra"]["abc_reviewed_by"], "张三")
             self.assertEqual(data["proxies"][0]["host"], "gw")
             self.assertEqual(data["proxies"][0]["port"], 8000)
         finally:
@@ -614,6 +622,120 @@ class TestSub2ApiExport(unittest.TestCase):
         self.assertTrue(expires_at_from_access_token(at).startswith("2100-"))
         self.assertEqual(plan_from_access_token("not-a-jwt"), "")
 
+
+
+class TestReviewQueue(unittest.TestCase):
+    """真人核对门禁：入队 / approve / reject / 只导出通过审核的账号"""
+
+    def _jwt(self, plan="plus", account_id="acc_1", exp=4102444800):
+        import jwt
+        return jwt.encode(
+            {
+                "exp": exp,
+                "https://api.openai.com/auth": {
+                    "chatgpt_plan_type": plan,
+                    "chatgpt_account_id": account_id,
+                },
+            },
+            "secret",
+            algorithm="HS256",
+        )
+
+    def test_enqueue_is_idempotent_and_preserves_decisions(self):
+        from review import (STATUS_APPROVED, STATUS_PENDING, approve, enqueue_accounts,
+                            summary)
+        accounts = [
+            {"email": "A@X.com", "subscription": {"plan": "plus"}, "subscription_state": "verified"},
+            {"email": "b@x.com"},
+            {"email": ""},          # 无邮箱忽略
+            "not-a-dict",
+        ]
+        q = enqueue_accounts(accounts)
+        self.assertEqual(summary(q)["pending"], 2)
+        self.assertIn("a@x.com", q["accounts"])          # email 归一化成小写
+        self.assertEqual(q["accounts"]["a@x.com"]["status"], STATUS_PENDING)
+        self.assertEqual(q["accounts"]["a@x.com"]["plan"], "plus")
+        self.assertEqual(q["accounts"]["a@x.com"]["subscription_state"], "verified")
+        approve(q, "a@x.com", "张三")
+        # 再次同步：不覆盖已有审核结论，只刷新快照
+        q = enqueue_accounts([{"email": "a@x.com", "subscription": {"plan": "team"}}], q)
+        self.assertEqual(q["accounts"]["a@x.com"]["status"], STATUS_APPROVED)
+        self.assertEqual(q["accounts"]["a@x.com"]["reviewer"], "张三")
+        self.assertEqual(q["accounts"]["a@x.com"]["plan"], "team")
+        self.assertEqual(summary(q)["pending"], 1)
+
+    def test_decide_requires_reviewer_and_known_account(self):
+        from review import approve, enqueue_accounts, reject
+        q = enqueue_accounts([{"email": "a@x.com"}])
+        with self.assertRaises(ValueError):
+            approve(q, "a@x.com", "   ")
+        with self.assertRaises(KeyError):
+            approve(q, "missing@x.com", "张三")
+        with self.assertRaises(ValueError):
+            from review import decide
+            decide(q, "a@x.com", "pending", "张三")
+        entry = reject(q, "a@x.com", "李四", "邮箱可疑")
+        self.assertEqual(entry["status"], "rejected")
+        self.assertEqual(entry["reviewer"], "李四")
+        self.assertTrue(entry["reviewed_at"].endswith("Z"))
+        self.assertEqual(entry["note"], "邮箱可疑")
+
+    def test_save_and_load_roundtrip(self):
+        import shutil
+        import tempfile
+        from review import approve, enqueue_accounts, load_queue, save_queue, summary
+        tmp = tempfile.mkdtemp()
+        try:
+            queue_file = os.path.join(tmp, "review_queue.json")
+            q = enqueue_accounts([{"email": "a@x.com"}, {"email": "b@x.com"}])
+            approve(q, "a@x.com", "张三")
+            save_queue(q, queue_file)
+            reloaded = load_queue(queue_file)
+            self.assertEqual(summary(reloaded)["approved"], 1)
+            self.assertEqual(summary(reloaded)["pending"], 1)
+            self.assertEqual(reloaded["accounts"]["a@x.com"]["reviewer"], "张三")
+            self.assertIsNone(reloaded["accounts"]["b@x.com"]["reviewed_at"])
+            # 不存在的队列文件 → 空队列，不抛异常
+            self.assertEqual(summary(load_queue(os.path.join(tmp, "nope.json")))["total"], 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_export_only_approved_accounts(self):
+        import shutil
+        import tempfile
+        from review import approve, enqueue_accounts, reject, save_queue
+        from sub2api_export import export_sub2api
+        tmp = tempfile.mkdtemp()
+        try:
+            at = self._jwt()
+            accounts = [
+                {"email": "ok@x.com", "access_token": at},
+                {"email": "pending@x.com", "access_token": at},
+                {"email": "bad@x.com", "access_token": at},
+            ]
+            acc_file = os.path.join(tmp, "all_accounts.json")
+            bind_file = os.path.join(tmp, "account_ip_map.json")
+            queue_file = os.path.join(tmp, "review_queue.json")
+            out = os.path.join(tmp, "sub2api_import.json")
+            with open(acc_file, "w", encoding="utf-8") as f:
+                json.dump({"accounts": accounts}, f)
+            with open(bind_file, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "accounts": {}}, f)
+            q = enqueue_accounts(accounts)
+            approve(q, "ok@x.com", "张三")
+            reject(q, "bad@x.com", "张三", "订阅未生效")
+            save_queue(q, queue_file)
+            export_sub2api(acc_file, bind_file, out, review_file=queue_file)
+            with open(out, encoding="utf-8") as f:
+                data = json.load(f)["data"]
+            self.assertEqual([a["name"] for a in data["accounts"]], ["ok@x.com"])
+            # 显式关闭门禁时导出全部
+            export_sub2api(acc_file, bind_file, out, review_file=queue_file, only_approved=False)
+            with open(out, encoding="utf-8") as f:
+                data_all = json.load(f)["data"]
+            self.assertEqual(len(data_all["accounts"]), 3)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 class TestProxyPool(unittest.TestCase):
     """住宅 IP 池：每 IP 账号上限 + 自动切换 + 持久化"""

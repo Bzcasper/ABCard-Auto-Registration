@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_ACCOUNTS_FILE = "outputs/all_accounts.json"
 DEFAULT_BINDING_FILE = "outputs/account_ip_map.json"
 DEFAULT_OUT_FILE = "outputs/sub2api_import.json"
+DEFAULT_REVIEW_FILE = "outputs/review_queue.json"
 
 PLATFORM_OPENAI = "openai"
 ACCOUNT_TYPE_OAUTH = "oauth"
@@ -119,10 +120,12 @@ def account_id_from_access_token(access_token: str) -> str:
 # ── 核心：构建导入 payload ────────────────────────────────────────────
 
 def build_sub2api_payload(accounts: List[dict], bindings: Dict[str, dict],
-                          concurrency: int = 0, priority: int = 0) -> dict:
+                          concurrency: int = 0, priority: int = 0,
+                          reviews: Optional[Dict[str, dict]] = None) -> dict:
     """
     accounts: all_accounts.json 里的账号 dict 列表
     bindings: {"<email小写>": {"proxy": "...", "label": "...", "session": "...", "proxy_key": "..."}}
+    reviews: {"<email小写>": {"reviewer": "...", "reviewed_at": "..."}}（人工核对信息，写进 extra）
     """
     proxies: List[dict] = []
     seen_proxy_keys = set()
@@ -180,6 +183,10 @@ def build_sub2api_payload(accounts: List[dict], bindings: Dict[str, dict],
             "abc_proxy": binding.get("label", ""),
             "abc_proxy_session": binding.get("session", ""),
         }
+        review = (reviews or {}).get(email.lower()) or {}
+        if review:
+            extra["abc_reviewed_by"] = review.get("reviewer", "")
+            extra["abc_reviewed_at"] = review.get("reviewed_at", "")
         if subscription:
             extra["abc_subscription"] = subscription
 
@@ -234,11 +241,32 @@ def export_sub2api(
     out_file: str = DEFAULT_OUT_FILE,
     concurrency: int = 0,
     priority: int = 0,
+    review_file: str = DEFAULT_REVIEW_FILE,
+    only_approved: bool = True,
 ) -> str:
-    """读账号 + 绑定表 → 写 Sub2API 导入文件，返回输出路径。"""
+    """
+    读账号 + 绑定表（+ 人工核对队列）→ 写 Sub2API 导入文件，返回输出路径。
+
+    only_approved=True（默认）时只导出审核队列里 status=approved 的账号，
+    核对人 / 核对时间写进账号 extra（abc_reviewed_by / abc_reviewed_at）。
+    """
     accounts = _accounts_list(_load_json(accounts_file, {"accounts": []}))
     bindings = (_load_json(binding_file, {"accounts": {}}) or {}).get("accounts", {}) or {}
-    payload = build_sub2api_payload(accounts, bindings, concurrency=concurrency, priority=priority)
+    reviews: Dict[str, dict] = {}
+    if only_approved:
+        from review import load_queue, filter_accounts, review_map, summary as review_summary
+        queue = load_queue(review_file)
+        kept = filter_accounts(accounts, queue)
+        stats = review_summary(queue)
+        logger.info(
+            f"人工核对门禁: 导出 {len(kept)}/{len(accounts)} 个账号"
+            f"（队列 pending={stats['pending']} approved={stats['approved']} "
+            f"rejected={stats['rejected']}）"
+        )
+        accounts = kept
+        reviews = review_map(queue)
+    payload = build_sub2api_payload(accounts, bindings, concurrency=concurrency,
+                                    priority=priority, reviews=reviews)
 
     d = os.path.dirname(os.path.abspath(out_file))
     os.makedirs(d, exist_ok=True)
@@ -259,19 +287,25 @@ def _cli():
     parser.add_argument("--accounts", default=DEFAULT_ACCOUNTS_FILE, help="all_accounts.json 路径")
     parser.add_argument("--bindings", default=DEFAULT_BINDING_FILE, help="account_ip_map.json 路径")
     parser.add_argument("--out", default=DEFAULT_OUT_FILE, help="输出文件路径")
+    parser.add_argument("--review", default=DEFAULT_REVIEW_FILE, help="review_queue.json 路径")
+    parser.add_argument("--include-unreviewed", action="store_true",
+                        help="忽略人工核对队列，导出全部账号（默认只导出 approved）")
     parser.add_argument("--concurrency", type=int, default=0)
     parser.add_argument("--priority", type=int, default=0)
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     path = export_sub2api(args.accounts, args.bindings, args.out,
-                           concurrency=args.concurrency, priority=args.priority)
+                           concurrency=args.concurrency, priority=args.priority,
+                           review_file=args.review,
+                           only_approved=not args.include_unreviewed)
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)["data"]
     print(f"账号 {len(data['accounts'])} 个，代理 {len(data['proxies'])} 条 → {path}")
     for a in data["accounts"][:10]:
         print(f"  {a['name']}  plan={a['credentials'].get('plan_type', '-')}  "
-              f"proxy={'yes' if a.get('proxy_key') else 'no'}")
+              f"proxy={'yes' if a.get('proxy_key') else 'no'}  "
+              f"reviewed_by={a.get('extra', {}).get('abc_reviewed_by', '-')}")
 
 
 if __name__ == "__main__":

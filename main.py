@@ -213,12 +213,31 @@ def run_batch(config: Config, count: int = 1, skip_register: bool = False, delay
 
     if pool is not None:
         try:
+            from review import enqueue_accounts, load_queue, save_queue, summary as review_summary
             from sub2api_export import export_sub2api
             _out_dir = os.path.dirname(pool.binding_file) or "outputs"
+            accounts_file = os.path.join(_out_dir, "all_accounts.json")
+            queue_file = os.path.join(_out_dir, "review_queue.json")
+            # 新产出的账号先进入「待人工核对」队列；只有人工 approve 的账号才会被导出
+            try:
+                with open(accounts_file, "r", encoding="utf-8") as f:
+                    _raw = json.load(f)
+                _acc_list = _raw.get("accounts", []) if isinstance(_raw, dict) else _raw
+                save_queue(enqueue_accounts(_acc_list or [], load_queue(queue_file)), queue_file)
+            except Exception as e:
+                logger.warning(f"同步审核队列失败: {e}")
             export_sub2api(
-                accounts_file=os.path.join(_out_dir, "all_accounts.json"),
+                accounts_file=accounts_file,
                 binding_file=pool.binding_file,
                 out_file=os.path.join(_out_dir, "sub2api_import.json"),
+                review_file=queue_file,
+                only_approved=True,
+            )
+            _s = review_summary(load_queue(queue_file))
+            logger.info(
+                f"人工核对队列: 待核对 {_s['pending']}，已通过 {_s['approved']}，"
+                f"已拒绝 {_s['rejected']}；核对命令: "
+                f"python review.py approve <email> --reviewer <核对人>"
             )
         except Exception as e:
             logger.warning(f"导出 Sub2API 导入文件失败: {e}")
