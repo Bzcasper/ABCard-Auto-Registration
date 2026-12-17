@@ -77,6 +77,29 @@ cp config.example.json config.json
 - `captcha.client_key` — YesCaptcha API Key (可选, API 模式才需要)
 - `proxy` — 代理地址（最好为住宅 IP）
 - `code_system_enabled` — 兑换码门禁开关（默认 `false`，无拦截；设为 `true` 启用）
+- `proxy_pool` — 住宅 IP 池（可选，批量注册时强烈建议开启）：
+
+```json
+{
+  "proxy_pool": {
+    "enabled": true,
+    "proxies": [],
+    "file": "proxies.txt",
+    "max_accounts_per_ip": 5,
+    "session_username_template": "{username}-session-{session}",
+    "session_ttl_minutes": 30,
+    "sticky_session": true,
+    "cooldown_seconds": 0,
+    "reset_on_exhausted": false
+  }
+}
+```
+
+  - 代理写在 `proxies.txt`（每行一个，`http://user:pass@host:port`，行尾可加 `| 3` 单独限制该 IP 的账号数）或直接写在 `proxies` 数组里。
+  - 每个 IP 最多承载 `max_accounts_per_ip` 个账号（默认 5），用满自动换下一个 IP；同一个账号的注册 → 结账 → 支付全程固定同一个 IP。
+  - 住宅代理的“会话串”用 `session_username_template`（如 `{username}-session-{session}`）实现，每个账号一个独立 session（= 固定出口 IP）。
+  - 用量记录在 `outputs/proxy_usage.json`，重启后继续累计；`python3 proxy_pool.py` 查看，`python3 proxy_pool.py --reset` 清零。
+  - 批量注册：`python3 main.py -c config.json --count 10 --delay 20`（每个 IP 用满即换，池子用满则停止）。
 
 ## 快速开始
 

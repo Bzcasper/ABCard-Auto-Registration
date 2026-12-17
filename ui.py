@@ -19,6 +19,7 @@ from mail_provider import MailProvider
 from auth_flow import AuthFlow, AuthResult
 from payment_flow import PaymentFlow
 from logger import ResultStore
+from proxy_pool import ProxyPool
 from database import init_db
 from code_manager import validate_code, reserve_use, complete_use, update_execution, get_code_history, get_code_info
 
@@ -597,6 +598,14 @@ if dev_mode:
 
 with proxy_col:
     proxy = st.text_input("代理", placeholder="http://127.0.0.1:7897", key="w_proxy")
+    use_pool = st.checkbox("住宅 IP 池轮换", value=False, key="w_use_pool",
+                            help="从 proxies.txt 读取住宅代理；每个 IP 用满 N 个账号后自动换下一个 IP")
+    if use_pool:
+        _pc1, _pc2 = st.columns(2)
+        pool_max = _pc1.number_input("每 IP 最多账号", min_value=1, max_value=50, value=5, key="w_pool_max")
+        pool_file = _pc2.text_input("池文件", value="proxies.txt", key="w_pool_file")
+    else:
+        pool_max, pool_file = 5, "proxies.txt"
 
 # ── 已有账号选择 / Token 输入 ──
 cred_email = ""
@@ -896,9 +905,23 @@ def _calc_progress_pct():
 
 def _run_flow_thread(rd, cs):
     """在后台线程中执行完整流程 (cs = config_snapshot)"""
+    pool = None
+    lease = None
     try:
         cfg = Config()
         cfg.proxy = cs["proxy"]
+        if cs.get("use_pool"):
+            cfg.proxy_pool.enabled = True
+            cfg.proxy_pool.file = cs.get("pool_file") or "proxies.txt"
+            cfg.proxy_pool.max_accounts_per_ip = int(cs.get("pool_max") or 5)
+            pool = ProxyPool.from_config(cfg)
+            if pool is None:
+                raise RuntimeError("住宅 IP 池为空：请检查 proxies.txt 里的代理")
+            lease = pool.acquire()
+            if lease is None:
+                raise RuntimeError("住宅 IP 池已用满（每个 IP 都达到账号上限），可执行 python proxy_pool.py --reset 重置")
+            cfg.proxy = lease.url
+            rd["proxy_label"] = lease.label
         cfg.mail.email_domain = cs["mail_domain"]
         cfg.mail.worker_domain = cs["mail_worker"]
         cfg.mail.admin_token = cs["mail_token"]
@@ -1021,6 +1044,10 @@ def _run_flow_thread(rd, cs):
         rd["error"] = str(e)
         logging.getLogger("ui").error(f"EXCEPTION: {traceback.format_exc()}")
     finally:
+        if pool is not None and lease is not None:
+            pool.report(lease, success=bool(rd.get("email")))
+            if not rd.get("email"):
+                pool.refund(lease)
         rd["_done"] = True
 
     try:
@@ -1098,6 +1125,7 @@ with tab_run:
 
         st.session_state._flow_config = {
             "proxy": proxy or None,
+            "use_pool": use_pool, "pool_max": int(pool_max), "pool_file": pool_file,
             "mail_domain": mail_domain, "mail_worker": mail_worker, "mail_token": mail_token,
             "workspace_name": workspace_name, "seat_quantity": seat_quantity, "promo_campaign": promo_campaign,
             "plan_type": plan_type,

@@ -434,5 +434,219 @@ class TestHistoryMigration(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestProxyPool(unittest.TestCase):
+    """住宅 IP 池：每 IP 账号上限 + 自动切换 + 持久化"""
+
+    def _pool(self, tmp, **kw):
+        from config import ProxyPoolConfig
+        from proxy_pool import ProxyPool
+        kw.setdefault("proxies", [
+            "http://u:p@gw1.example.com:8000",
+            "http://u:p@gw2.example.com:8000",
+        ])
+        kw.setdefault("file", "")
+        kw.setdefault("max_accounts_per_ip", 5)
+        cfg = ProxyPoolConfig(enabled=True, state_file=os.path.join(tmp, "usage.json"), **kw)
+        return ProxyPool(cfg)
+
+    def test_parse_proxy_line_variants(self):
+        from proxy_pool import _parse_proxy_line
+        self.assertIsNone(_parse_proxy_line("# comment"))
+        self.assertIsNone(_parse_proxy_line("   "))
+        self.assertEqual(_parse_proxy_line("http://u:p@h:1"), ("http://u:p@h:1", None))
+        self.assertEqual(_parse_proxy_line("u:p@h:1 | 3"), ("http://u:p@h:1", 3))
+        self.assertEqual(_parse_proxy_line("http://u:p@h:1 | 2  # note"), ("http://u:p@h:1", 2))
+        self.assertEqual(_parse_proxy_line("socks5://u:p@h:1"), ("socks5://u:p@h:1", None))
+
+    def test_load_from_file_with_cap_and_dedupe(self):
+        import shutil
+        import tempfile
+        from config import ProxyPoolConfig
+        from proxy_pool import ProxyPool
+        tmp = tempfile.mkdtemp()
+        try:
+            f = os.path.join(tmp, "proxies.txt")
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write("# header\n")
+                fh.write("http://u:p@h1:1\n")
+                fh.write("http://u:p@h2:1 | 2\n")
+                fh.write("http://u:p@h1:1\n")  # 重复
+                fh.write("\n")
+            cfg = ProxyPoolConfig(enabled=True, file=f, max_accounts_per_ip=5,
+                                  state_file=os.path.join(tmp, "u.json"))
+            pool = ProxyPool(cfg)
+            self.assertEqual(len(pool.entries), 2)
+            self.assertEqual(pool.entries[0].max_accounts, 5)
+            self.assertEqual(pool.entries[1].max_accounts, 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_rotation_switches_after_cap(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp)
+            hosts = [pool.acquire().label for _ in range(5)]
+            self.assertTrue(all("gw1.example.com" in h for h in hosts))
+            lease6 = pool.acquire()
+            self.assertIn("gw2.example.com", lease6.label)
+            self.assertEqual(lease6.ordinal, 1)
+            for _ in range(4):
+                self.assertIn("gw2.example.com", pool.acquire().label)
+            # 两个 IP 都满 → None
+            self.assertIsNone(pool.acquire())
+            st = pool.stats()
+            self.assertEqual(st.total_used, 10)
+            self.assertEqual(st.available_ips, 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_persistence_across_instances(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp)
+            for _ in range(4):
+                pool.acquire()
+            # 新实例（模拟进程重启）继续累计，不超用
+            pool2 = self._pool(tmp)
+            lease = pool2.acquire()
+            self.assertIn("gw1.example.com", lease.label)
+            self.assertEqual(lease.ordinal, 5)
+            self.assertIn("gw2.example.com", pool2.acquire().label)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_reset_on_exhausted(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, proxies=["http://u:p@gw1:1"], max_accounts_per_ip=2,
+                              reset_on_exhausted=True)
+            self.assertIsNotNone(pool.acquire())
+            self.assertIsNotNone(pool.acquire())
+            lease = pool.acquire()  # 用满后重置再分配
+            self.assertIsNotNone(lease)
+            self.assertEqual(lease.ordinal, 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_refund_returns_slot(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, proxies=["http://u:p@gw1:1"], max_accounts_per_ip=2)
+            l1 = pool.acquire()
+            l2 = pool.acquire()
+            self.assertIsNone(pool.acquire())
+            pool.refund(l2)
+            l3 = pool.acquire()
+            self.assertEqual(l3.ordinal, 2)
+            self.assertEqual(pool.stats().total_used, 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_report_counts_success_fail(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, proxies=["http://u:p@gw1:1"], max_accounts_per_ip=3)
+            l1 = pool.acquire()
+            pool.report(l1, success=True)
+            l2 = pool.acquire()
+            pool.report(l2, success=False)
+            d = pool.stats().detail[0]
+            self.assertEqual(d["success"], 1)
+            self.assertEqual(d["fail"], 1)
+            self.assertEqual(d["used"], 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_session_template_and_mask(self):
+        from proxy_pool import apply_session, mask_proxy
+        url = "http://user:pass@gw.example.com:8000"
+        out = apply_session(url, "ab12cd34", "{username}-session-{session}-{ttl}", 30)
+        self.assertEqual(out, "http://user-session-ab12cd34-30:pass@gw.example.com:8000")
+        # 无模板 / 无用户名时保持原样
+        self.assertEqual(apply_session(url, "s", "", 0), url)
+        self.assertEqual(apply_session("http://gw:8000", "s", "{username}-{session}", 0), "http://gw:8000")
+        # 模板写错不抛异常
+        self.assertEqual(apply_session(url, "s", "{bad}", 0), url)
+        # 脱敏
+        self.assertEqual(mask_proxy(url), "http://user:***@gw.example.com:8000")
+        self.assertEqual(mask_proxy("http://gw:8000"), "http://gw:8000")
+
+    def test_lease_uses_session_and_keeps_url_stable(self):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            pool = self._pool(tmp, proxies=["http://user:pass@gw1:8000"], max_accounts_per_ip=5,
+                              session_username_template="{username}-session-{session}")
+            lease = pool.acquire(account_id="a@b.com")
+            self.assertIn("-session-", lease.url)
+            self.assertTrue(lease.url.startswith("http://user-session-"))
+            self.assertNotIn(":pass@", lease.label)  # 日志/标签脱敏
+            # 同一个 account_id 得到同一个 session（= 同一出口 IP）
+            lease2 = pool.acquire(account_id="a@b.com")
+            self.assertEqual(lease.session, lease2.session)
+            # 不同账号换 session
+            lease3 = pool.acquire(account_id="c@d.com")
+            self.assertNotEqual(lease.session, lease3.session)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_from_config_disabled_and_empty(self):
+        import shutil
+        import tempfile
+        from config import Config
+        from proxy_pool import ProxyPool
+        tmp = tempfile.mkdtemp()
+        try:
+            cfg = Config()
+            cfg.proxy_pool.state_file = os.path.join(tmp, "u.json")
+            self.assertIsNone(ProxyPool.from_config(cfg))  # 默认未启用
+            cfg.proxy_pool.enabled = True
+            cfg.proxy_pool.file = ""
+            self.assertIsNone(ProxyPool.from_config(cfg))  # 启用但无代理
+            cfg.proxy_pool.proxies = ["http://u:p@gw1:1"]
+            pool = ProxyPool.from_config(cfg)
+            self.assertIsNotNone(pool)
+            self.assertIsNotNone(pool.acquire())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_config_roundtrip_proxy_pool(self):
+        import shutil
+        import tempfile
+        from config import Config
+        tmp = tempfile.mkdtemp()
+        try:
+            p = os.path.join(tmp, "cfg.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "proxy_pool": {
+                        "enabled": True,
+                        "proxies": ["http://u:p@gw1:1"],
+                        "max_accounts_per_ip": 4,
+                        "session_username_template": "{username}-session-{session}",
+                        "unknown_key_should_be_ignored": 1,
+                    }
+                }, f)
+            cfg = Config.from_file(p)
+            self.assertTrue(cfg.proxy_pool.enabled)
+            self.assertEqual(cfg.proxy_pool.max_accounts_per_ip, 4)
+            self.assertEqual(cfg.proxy_pool.proxies, ["http://u:p@gw1:1"])
+            self.assertIn("proxy_pool", cfg.to_dict())
+            self.assertEqual(cfg.to_dict()["proxy_pool"]["max_accounts_per_ip"], 4)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

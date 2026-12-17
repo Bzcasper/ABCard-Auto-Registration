@@ -1,0 +1,17 @@
+# 住宅 IP 池（每行一个代理，复制成 proxies.txt 后填写真实凭据；proxies.txt 已在 .gitignore 中）
+#
+# 格式：
+#   http://user:pass@host:port
+#   socks5://user:pass@host:port
+#   http://user:pass@host:port | 3        # 行尾用 | N 单独指定该 IP 最多注册几个账号（默认 5）
+#
+# 说明：
+# - 每个 IP 用满 N 个账号后自动换下一个 IP；同一账号的注册+支付全程固定同一个 IP。
+# - 住宅代理的“会话串”由 config.json 的 proxy_pool.session_username_template 控制，例如
+#   "{username}-session-{session}"，程序会为每个账号生成独立 session（= 固定出口 IP）。
+# - 用量记录在 outputs/proxy_usage.json，重启后继续累计；`python proxy_pool.py` 可查看，
+#   `python proxy_pool.py --reset` 清零。
+
+http://user:pass@residential-gw.example.com:8000
+http://user:pass@residential-gw.example.com:8001
+http://user:pass@residential-gw.example.com:8002 | 3

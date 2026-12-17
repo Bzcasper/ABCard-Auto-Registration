@@ -16,12 +16,14 @@ import logging
 import os
 import sys
 import time
+import copy
 from datetime import datetime
 
 from config import Config, CardInfo
 from mail_provider import MailProvider
 from auth_flow import AuthFlow, AuthResult
 from payment_flow import PaymentFlow
+from proxy_pool import ProxyPool
 from logger import setup_logging, ResultStore
 
 logger = logging.getLogger("main")
@@ -150,12 +152,66 @@ def run_full_flow(config: Config, skip_register: bool = False):
     return final_result
 
 
+def run_batch(config: Config, count: int = 1, skip_register: bool = False, delay: float = 20.0):
+    """
+    批量注册多个账号。启用了住宅 IP 池时：
+    - 每个账号的整条流程（注册 → 结账 → 支付）固定使用同一个住宅 IP（sticky）；
+    - 单个 IP 用满 max_accounts_per_ip 个账号后，自动换下一个住宅 IP；
+    - 池子用满且未开启 reset_on_exhausted 时停止，不会在同一个 IP 上超量注册。
+    """
+    pool = ProxyPool.from_config(config)
+    if pool is not None:
+        logger.info(pool.summary())
+    elif config.proxy_pool.enabled:
+        logger.warning("住宅 IP 池已启用但未加载到可用代理，退回使用 config.proxy")
+
+    results = []
+    for i in range(max(1, int(count))):
+        cfg = copy.deepcopy(config)
+        lease = None
+        if pool is not None:
+            lease = pool.acquire()
+            if lease is None:
+                logger.error(f"住宅 IP 池已用满，停止批量注册（已完成 {i} 个账号）")
+                break
+            cfg.proxy = lease.url
+            logger.info(
+                f"[{i + 1}/{count}] 住宅 IP: {lease.label} | 该 IP 第 {lease.ordinal}/{lease.max_accounts} 个账号"
+                + (f" | session={lease.session}" if lease.session else "")
+            )
+
+        account_created = False
+        try:
+            result = run_full_flow(cfg, skip_register=skip_register)
+            account_created = bool((result.get("auth") or {}).get("email"))
+            results.append(result)
+        except Exception as e:
+            logger.exception(f"[{i + 1}/{count}] 账号流程异常: {e}")
+        finally:
+            if lease is not None:
+                # 该 IP 上确实建出了账号 → 占用名额；否则统计失败并把名额退回
+                pool.report(lease, success=account_created)
+                if not account_created:
+                    pool.refund(lease)
+
+        if i + 1 < max(1, int(count)) and delay > 0:
+            logger.info(f"等待 {delay:.0f}s 后继续下一个账号...")
+            time.sleep(delay)
+
+    if pool is not None:
+        logger.info(pool.summary())
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="自动化绑卡支付")
     parser.add_argument("--config", "-c", default="config.json", help="配置文件路径")
     parser.add_argument("--skip-register", action="store_true", help="跳过注册，使用已有凭证")
     parser.add_argument("--interactive", "-i", action="store_true", help="交互式输入卡信息")
     parser.add_argument("--debug", action="store_true", help="启用调试日志")
+    parser.add_argument("--count", "-n", type=int, default=1,
+                        help="批量注册账号数（启用住宅 IP 池时每个 IP 用满 max_accounts_per_ip 个自动换 IP）")
+    parser.add_argument("--delay", type=float, default=20.0, help="批量时账号之间的间隔秒数")
     args = parser.parse_args()
 
     if args.debug:
@@ -176,7 +232,10 @@ def main():
     if args.interactive:
         config.card = interactive_card_input()
 
-    run_full_flow(config, skip_register=args.skip_register)
+    if args.count and args.count > 1:
+        run_batch(config, count=args.count, skip_register=args.skip_register, delay=args.delay)
+    else:
+        run_full_flow(config, skip_register=args.skip_register)
 
 
 if __name__ == "__main__":
