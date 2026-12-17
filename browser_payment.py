@@ -21,7 +21,13 @@ import time
 import uuid
 from typing import Optional
 
+
+from http_client import DEFAULT_IMPERSONATE, user_agent_for
+
 logger = logging.getLogger(__name__)
+
+# 协议侧请求使用的 UA：与 curl_cffi 指纹版本保持一致
+_UA = user_agent_for(DEFAULT_IMPERSONATE)
 
 
 class BrowserPayment:
@@ -43,7 +49,8 @@ class BrowserPayment:
                                 billing_currency: str = "USD",
                                 workspace_name: str = "MyWorkspace",
                                 seat_quantity: int = 5,
-                                plan_type: str = "team") -> dict:
+                                plan_type: str = "team",
+                                promo_campaign_id: str = None) -> dict:
         """
         用 ChatGPT API 创建 checkout session, 返回 checkout 数据。
         这一步必须走 ChatGPT API (需要认证)。
@@ -85,10 +92,7 @@ class BrowserPayment:
             "Referer": "https://chatgpt.com/",
             "oai-device-id": did,
             "openai-sentinel-token": sentinel_token,
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
         if plan_type == "plus":
             body = {
@@ -98,7 +102,7 @@ class BrowserPayment:
                     "currency": billing_currency,
                 },
                 "promo_campaign": {
-                    "promo_campaign_id": "plus-1-month-free",
+                    "promo_campaign_id": promo_campaign_id or "plus-1-month-free",
                     "is_coupon_from_query_param": False,
                 },
                 "checkout_ui_mode": "custom",
@@ -117,7 +121,7 @@ class BrowserPayment:
                 },
                 "cancel_url": "https://chatgpt.com/#team-pricing",
                 "promo_campaign": {
-                    "promo_campaign_id": "team-1-month-free",
+                    "promo_campaign_id": promo_campaign_id or "team-1-month-free",
                     "is_coupon_from_query_param": False,
                 },
                 "checkout_ui_mode": "custom",
@@ -1530,7 +1534,9 @@ class BrowserPayment:
 
                     # 检查页面是否跳转到成功页面
                     current_url = page.url
-                    if "subscribed=true" in current_url or "success" in current_url.lower():
+                    if ("subscribed=true" in current_url.lower()
+                            or re.search(r"[?&]success=(true|1)\b", current_url, re.I)
+                            or "/success" in current_url.lower()):
                         logger.info(f"[Checkout] ✅ 支付成功! URL: {current_url[:80]}")
                         return {"success": True, "step": "complete", "url": current_url}
 
@@ -1560,7 +1566,7 @@ class BrowserPayment:
                         body_text = page.evaluate("document.body.innerText.substring(0, 2000)")
                         body_lower = body_text.lower()
 
-                        if any(kw in body_lower for kw in ("payment successful", "支付成功", "successfully subscribed", "welcome to")):
+                        if any(kw in body_lower for kw in ("payment successful", "支付成功", "successfully subscribed")):
                             logger.info("[Checkout] ✅ 支付成功 (页面文本)")
                             return {"success": True, "step": "complete"}
 
@@ -1640,6 +1646,7 @@ class BrowserPayment:
         chatgpt_proxy: str = None,
         timeout: int = 120,
         plan_type: str = "team",
+        promo_campaign_id: str = None,
     ) -> dict:
         """
         完整流程: API 创建 checkout -> 浏览器中执行 Stripe 支付
@@ -1665,6 +1672,7 @@ class BrowserPayment:
             workspace_name=workspace_name,
             seat_quantity=seat_quantity,
             plan_type=plan_type,
+            promo_campaign_id=promo_campaign_id,
         )
 
         cs_id = checkout_data.get("checkout_session_id", "")

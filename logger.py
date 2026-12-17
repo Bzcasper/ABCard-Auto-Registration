@@ -26,7 +26,12 @@ def setup_logging(debug: bool = False, log_dir: str = "logs") -> str:
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if debug else logging.INFO)
 
-    # 清除旧 handler
+    # 清除旧 handler（先 close，避免文件句柄泄漏 / Windows 上无法删除日志）
+    for h in list(root.handlers):
+        try:
+            h.close()
+        except Exception:
+            pass
     root.handlers.clear()
 
     # 终端 handler
@@ -63,14 +68,38 @@ class ResultStore:
         self._ensure_history_header()
 
     def _ensure_history_header(self):
+        header = [
+            "timestamp", "email", "status",
+            "checkout_session_id", "payment_status",
+            "subscription_state", "error", "detail_file",
+        ]
         if not os.path.exists(self.history_file):
             with open(self.history_file, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
-                writer.writerow([
-                    "timestamp", "email", "status",
-                    "checkout_session_id", "payment_status",
-                    "error", "detail_file",
-                ])
+                writer.writerow(header)
+            return
+        # 旧文件缺少 subscription_state 列 → 原地补列，避免后续行错位
+        try:
+            with open(self.history_file, "r", newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+        except Exception:
+            return
+        if not rows or rows[0] == header:
+            return
+        old_header = rows[0]
+        if "subscription_state" in old_header:
+            return
+        try:
+            idx = old_header.index("error")
+        except ValueError:
+            idx = len(old_header)
+        new_rows = [header]
+        for row in rows[1:]:
+            row = list(row) + [""] * max(0, len(old_header) - len(row))
+            row.insert(min(idx, len(row)), "")
+            new_rows.append(row[:len(header)])
+        with open(self.history_file, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(new_rows)
 
     def save_result(self, result: dict, prefix: str = "result") -> str:
         """保存完整结果到 JSON"""
@@ -89,6 +118,7 @@ class ResultStore:
         payment_status: str = "",
         error: str = "",
         detail_file: str = "",
+        subscription_state: str = "",
     ):
         """追加到历史 CSV"""
         with open(self.history_file, "a", newline="", encoding="utf-8") as f:
@@ -97,11 +127,45 @@ class ResultStore:
                 datetime.now().isoformat(),
                 email,
                 status,
-                checkout_session_id,
+                checkout_session_id or "",
                 payment_status,
+                subscription_state,
                 error,
                 detail_file,
             ])
+
+    def upsert_master_credentials(self, auth_dict: dict) -> str:
+        """把账号 upsert 到 outputs/all_accounts.json（{"accounts":[...]}），供 token_manager 使用。"""
+        path = os.path.join(self.output_dir, "all_accounts.json")
+        data = {"accounts": []}
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    data = {"accounts": [a for a in loaded if isinstance(a, dict)]}
+                elif isinstance(loaded, dict) and isinstance(loaded.get("accounts"), list):
+                    data = loaded
+            except Exception:
+                data = {"accounts": []}
+        accounts = data["accounts"]
+        email = str(auth_dict.get("email", "")).strip().lower()
+        record = dict(auth_dict)
+        replaced = False
+        if email:
+            for i, acc in enumerate(accounts):
+                if str(acc.get("email", "")).strip().lower() == email:
+                    accounts[i] = {**acc, **record}
+                    replaced = True
+                    break
+        if not replaced:
+            accounts.append(record)
+        data["updated_at"] = datetime.now().isoformat()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return path
 
     def save_credentials(self, auth_dict: dict, filename: Optional[str] = None) -> str:
         """单独保存凭证到 JSON"""

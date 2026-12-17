@@ -23,13 +23,14 @@ Usage:
 """
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import jwt  # PyJWT for decoding JWTs
 
-from http_client import create_http_session
+from http_client import create_http_session, DEFAULT_IMPERSONATE, user_agent_for
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,12 @@ class TokenManager:
         if credentials_path:
             self.credentials_path = Path(credentials_path)
         else:
-            self.credentials_path = Path("/home/trap/dev/ABCard/outputs/all_accounts.json")
+            # 默认使用仓库内 outputs/all_accounts.json，可用 ABC_ACCOUNTS_FILE 覆盖
+            env_path = os.environ.get("ABC_ACCOUNTS_FILE", "").strip()
+            if env_path:
+                self.credentials_path = Path(env_path)
+            else:
+                self.credentials_path = Path(__file__).resolve().parent / "outputs" / "all_accounts.json"
         
         self._cache: Optional[Dict[str, Any]] = None
         self._cache_mtime: float = 0
@@ -149,7 +155,18 @@ class TokenManager:
         
         with open(self.credentials_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        
+
+        # 兼容三种结构: {"accounts":[...]} / [...] / 单个扁平账号 dict
+        if isinstance(data, list):
+            data = {"accounts": [a for a in data if isinstance(a, dict)]}
+        elif isinstance(data, dict) and "accounts" not in data:
+            if "email" in data:
+                data = {"accounts": [data]}
+            else:
+                data = {"accounts": []}
+        elif isinstance(data, dict) and not isinstance(data.get("accounts"), list):
+            data["accounts"] = []
+
         self._cache = data
         self._cache_mtime = mtime
         return data
@@ -227,12 +244,9 @@ class TokenManager:
             "Accept": "application/json",
             "Referer": "https://chatgpt.com/",
             "Origin": "https://chatgpt.com",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": user_agent_for(DEFAULT_IMPERSONATE),
         }
-        
+
         resp = session.get(
             "https://chatgpt.com/api/auth/session",
             headers=headers,

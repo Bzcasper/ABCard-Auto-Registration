@@ -10,6 +10,7 @@
 import json
 import logging
 import re
+import time
 import uuid
 from typing import Optional
 
@@ -17,9 +18,12 @@ from config import Config, CardInfo, BillingInfo
 from auth_flow import AuthResult
 from stripe_fingerprint import StripeFingerprint
 from captcha_solver import CaptchaSolver
-from http_client import create_http_session
+from http_client import create_http_session, DEFAULT_IMPERSONATE, user_agent_for
 
 logger = logging.getLogger(__name__)
+
+# 与 curl_cffi 指纹(impersonate)版本一致的 UA，避免 UA/TLS 指纹错配被风控识别
+_UA = user_agent_for(DEFAULT_IMPERSONATE)
 
 
 class PaymentResult:
@@ -32,6 +36,8 @@ class PaymentResult:
         self.checkout_data: dict = {}  # ChatGPT checkout 原始返回
         self.success: bool = False
         self.error: str = ""
+        self.pi_status: str = ""  # Stripe PaymentIntent 状态 (processing/succeeded/...)
+        self.subscription_check: dict = {}  # 付款后权益校验结果
 
     def to_dict(self) -> dict:
         return {
@@ -39,6 +45,8 @@ class PaymentResult:
             "confirm_status": self.confirm_status,
             "success": self.success,
             "error": self.error,
+            "pi_status": self.pi_status,
+            "subscription_check": self.subscription_check,
             "confirm_response": self.confirm_response,
             "checkout_data": self.checkout_data,
         }
@@ -51,9 +59,9 @@ class PaymentFlow:
         self.config = config
         self.auth = auth_result
         self.session = create_http_session(proxy=config.proxy)  # ChatGPT 用 proxy
-        # Stripe 调用的代理 (None=直连, 或设为与 ChatGPT 同代理实现 IP 一致性)
-        self._stripe_proxy = stripe_proxy
-        self.fingerprint = StripeFingerprint(proxy=stripe_proxy)
+        # Stripe 调用的代理：默认与 ChatGPT 同代理，保证出口 IP 一致（降低风控）
+        self._stripe_proxy = stripe_proxy if stripe_proxy is not None else config.proxy
+        self.fingerprint = StripeFingerprint(proxy=self._stripe_proxy)
         self.result = PaymentResult()
         self.stripe_pk: str = ""  # Stripe publishable key
         self.checkout_url: str = ""  # Stripe checkout URL
@@ -109,10 +117,7 @@ class PaymentFlow:
             "Referer": "https://chatgpt.com/",
             "oai-device-id": self.auth.device_id,
             "openai-sentinel-token": sentinel,
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         plan = self.config.team_plan
@@ -235,10 +240,7 @@ class PaymentFlow:
             try:
                 headers = {
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "User-Agent": (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-                    ),
+                    "User-Agent": _UA,
                 }
                 resp = self.session.get(checkout_url, headers=headers, timeout=30, allow_redirects=True)
                 logger.debug(f"Checkout 页面状态: {resp.status_code}, 长度: {len(resp.text)}")
@@ -331,10 +333,7 @@ class PaymentFlow:
             "Accept": "application/json",
             "Origin": "https://js.stripe.com",
             "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         # Stripe API 使用配置的代理 (可能直连或走代理)
@@ -411,10 +410,7 @@ class PaymentFlow:
             "Accept": "application/json",
             "Origin": "https://js.stripe.com",
             "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         # 1) payment_pages/{cs}/init
@@ -499,10 +495,7 @@ class PaymentFlow:
             "Accept": "application/json",
             "Origin": "https://js.stripe.com",
             "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         url = f"https://api.stripe.com/v1/payment_pages/{checkout_session_id}/confirm"
@@ -520,6 +513,7 @@ class PaymentFlow:
             status = data.get("status", "")
             pi = data.get("payment_intent") or {}
             pi_status = pi.get("status", "")
+            self.result.pi_status = pi_status
             next_action = pi.get("next_action", {})
 
             if status == "complete" or (status == "open" and pi_status == "succeeded"):
@@ -647,10 +641,7 @@ class PaymentFlow:
             "Accept": "application/json",
             "Origin": "https://js.stripe.com",
             "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         resp = stripe_session.post(
@@ -709,6 +700,8 @@ class PaymentFlow:
             status = data.get("status", "")
             pi = data.get("payment_intent") or {}
             pi_status = pi.get("status", "")
+            self.result.pi_status = pi_status
+            self.result.success = False  # 新一轮 confirm，重置上一轮结果
             next_action = pi.get("next_action", {})
 
             if status == "complete" or (status == "open" and pi_status == "succeeded"):
@@ -791,10 +784,7 @@ class PaymentFlow:
                     "Accept": "application/json",
                     "Origin": "https://js.stripe.com",
                     "Referer": "https://js.stripe.com/",
-                    "User-Agent": (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-                    ),
+                    "User-Agent": _UA,
                 }
                 form_data = {
                     "client_secret": pi_client_secret,
@@ -856,8 +846,7 @@ class PaymentFlow:
 
         # hCaptcha 的 siteURL 应该是真实的 Stripe checkout 页面
         site_url = getattr(self, '_stripe_hosted_url', '') or self.checkout_url or "https://js.stripe.com"
-        ua = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
+        ua = _UA
         captcha_result = solver.solve_hcaptcha(
             site_key=site_key,
             site_url=site_url,
@@ -882,10 +871,7 @@ class PaymentFlow:
             "Accept": "application/json",
             "Origin": "https://js.stripe.com",
             "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
 
         form_data = {}
@@ -949,3 +935,23 @@ class PaymentFlow:
             self.result.error = str(e)
             logger.error(f"支付流程异常: {e}")
             return self.result
+
+    # ── Step 6: 付款后权益校验 ──
+    def verify_subscription(self, retries: int = 3, delay: float = 4.0) -> dict:
+        """付款后查询账号接口，确认订阅真的生效（三态：verified/not_active/unknown）。"""
+        from subscription_check import check_subscription
+
+        last = {"state": "unknown", "active": None, "plan": "",
+                "source": "", "status_code": None}
+        for attempt in range(1, max(1, retries) + 1):
+            last = check_subscription(self.session)
+            if last.get("state") == "verified":
+                break
+            if attempt < retries:
+                time.sleep(delay)
+        self.result.subscription_check = last
+        logger.info(
+            f"[支付 6/6] 订阅校验: state={last.get('state')} "
+            f"plan={last.get('plan')} source={last.get('source')}"
+        )
+        return last

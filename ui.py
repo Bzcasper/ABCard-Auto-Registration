@@ -973,16 +973,28 @@ def _run_flow_thread(rd, cs):
                     billing_email=auth_result.email, billing_currency=cs["currency"],
                     chatgpt_proxy=cfg.proxy, timeout=120,
                     plan_type=cs["plan_type"],
+                    promo_campaign_id=cs.get("promo_campaign") or None,
                 )
                 rd["checkout_data"] = br.get("checkout_data")
                 rd["checkout_session_id"] = br.get("checkout_data", {}).get("checkout_session_id", "")
                 rd["success"] = br.get("success", False)
                 rd["error"] = br.get("error", "")
                 rd["confirm_response"] = br
+                if rd["success"]:
+                    try:
+                        from http_client import create_http_session
+                        from subscription_check import check_subscription
+                        _s = create_http_session(proxy=cfg.proxy)
+                        _s.cookies.set("__Secure-next-auth.session-token", auth_result.session_token, domain=".chatgpt.com")
+                        if auth_result.device_id:
+                            _s.cookies.set("oai-did", auth_result.device_id, domain=".chatgpt.com")
+                        rd["subscription_check"] = check_subscription(_s)
+                    except Exception as _se:
+                        rd["subscription_check"] = {"state": "unknown", "error": str(_se)}
 
             else:
                 cfg.billing.email = auth_result.email
-                pf = PaymentFlow(cfg, auth_result)
+                pf = PaymentFlow(cfg, auth_result, stripe_proxy=cfg.proxy)
                 if af: pf.session = af.session
                 cs_id = pf.create_checkout_session()
                 rd["checkout_session_id"] = cs_id
@@ -997,6 +1009,9 @@ def _run_flow_thread(rd, cs):
                     rd["confirm_response"] = pay.confirm_response
                     rd["success"] = pay.success
                     rd["error"] = pay.error
+                    rd["pi_status"] = pay.pi_status
+                    if pay.success or pay.pi_status in ("succeeded", "processing"):
+                        rd["subscription_check"] = pf.verify_subscription()
                 else:
                     rd["success"] = True
         elif cs["do_register"]:
@@ -1013,8 +1028,9 @@ def _run_flow_thread(rd, cs):
         store.save_result(rd, "ui_run")
         if rd.get("email"):
             store.append_history(email=rd["email"], status="ui_run",
-                                 checkout_session_id=rd.get("checkout_session_id", ""),
+                                 checkout_session_id=rd.get("checkout_session_id", "") or "",
                                  payment_status=rd.get("confirm_status", ""),
+                                 subscription_state=(rd.get("subscription_check") or {}).get("state", ""),
                                  error=rd.get("error", ""))
     except Exception:
         pass

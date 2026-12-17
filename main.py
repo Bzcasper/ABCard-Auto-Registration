@@ -84,8 +84,10 @@ def run_full_flow(config: Config, skip_register: bool = False):
         # 保存凭证到 JSON 和 CSV
         cred_path = store.save_credentials(auth_result.to_dict())
         csv_path = store.append_credentials_csv(auth_result.to_dict())
+        master_path = store.upsert_master_credentials(auth_result.to_dict())
         logger.info(f"凭证已保存: {cred_path}")
         logger.info(f"凭证已追加到: {csv_path}")
+        logger.info(f"主账号文件已更新: {master_path}")
 
     final_result["auth"] = auth_result.to_dict()
 
@@ -108,6 +110,13 @@ def run_full_flow(config: Config, skip_register: bool = False):
     payment_result = payment_flow.run_payment()
     final_result["payment"] = payment_result.to_dict()
 
+    # 付款后权益校验：确认订阅/优惠真的在账号上生效（三态 verified/not_active/unknown）
+    subscription = {}
+    if payment_result.success or payment_result.pi_status in ("succeeded", "processing"):
+        subscription = payment_flow.verify_subscription()
+        final_result["subscription"] = subscription
+    subscription_state = subscription.get("state", "") if subscription else ""
+
     # ── 保存结果 ──
     prefix = "success" if payment_result.success else "failed"
     path = store.save_result(final_result, prefix)
@@ -116,8 +125,9 @@ def run_full_flow(config: Config, skip_register: bool = False):
     store.append_history(
         email=auth_result.email,
         status=prefix,
-        checkout_session_id=payment_result.checkout_session_id,
+        checkout_session_id=payment_result.checkout_session_id or "",
         payment_status=payment_result.confirm_status,
+        subscription_state=subscription_state,
         error=payment_result.error,
         detail_file=path,
     )
@@ -126,12 +136,15 @@ def run_full_flow(config: Config, skip_register: bool = False):
     print("\n" + "=" * 60)
     if payment_result.success:
         print("✅ 绑卡支付成功!")
-    elif payment_result.error == "requires_3ds_verification":
+    elif payment_result.error in ("requires_3ds_verification", "requires_3ds_redirect"):
         print("⚠️  支付需要 3DS 验证，请手动完成")
     else:
         print(f"❌ 支付失败: {payment_result.error}")
     print(f"   邮箱: {auth_result.email}")
-    print(f"   Checkout Session: {payment_result.checkout_session_id[:30]}...")
+    cs_id = payment_result.checkout_session_id or ""
+    print(f"   Checkout Session: {cs_id[:30]}..." if cs_id else "   Checkout Session: (无)")
+    if subscription_state:
+        print(f"   订阅校验: {subscription_state} (plan={subscription.get('plan', '') or 'n/a'})")
     print("=" * 60)
 
     return final_result

@@ -3,6 +3,8 @@ HTTP 客户端 - 使用 curl_cffi 实现 TLS 指纹模拟
 支持 Cloudflare 绕过，降级到 requests
 """
 import logging
+import random
+import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -21,14 +23,44 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-# 通用 UA
+# 通用 UA（默认/降级用）
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 )
 
+# impersonate 目标 -> 与之匹配的 UA，保证 TLS 指纹版本与 HTTP 头一致
+IMPERSONATE_PROFILES = {
+    "chrome142": USER_AGENT,
+    "chrome136": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    ),
+    "chrome124": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "chrome120": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+}
+DEFAULT_IMPERSONATE = "chrome142"
 
-def create_http_session(proxy: Optional[str] = None, impersonate: str = "chrome136"):
+
+def user_agent_for(impersonate: str) -> str:
+    """返回与 impersonate 指纹匹配的 UA，避免 UA 与 TLS 指纹版本漂移。"""
+    return IMPERSONATE_PROFILES.get(impersonate, USER_AGENT)
+
+
+def human_pause(min_seconds: float = 0.6, max_seconds: float = 2.2) -> float:
+    """步骤间随机停顿，避免固定间隔的机械请求节奏。返回实际睡眠秒数。"""
+    delay = random.uniform(min_seconds, max_seconds)
+    time.sleep(delay)
+    return delay
+
+
+def create_http_session(proxy: Optional[str] = None, impersonate: str = DEFAULT_IMPERSONATE):
     """
     创建 HTTP 会话。优先使用 curl_cffi 模拟浏览器 TLS 指纹，
     不可用时降级到 requests。
