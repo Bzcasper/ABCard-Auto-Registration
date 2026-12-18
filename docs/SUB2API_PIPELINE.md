@@ -143,8 +143,9 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 | ABCard 语法 | `py -3 -m py_compile (Get-ChildItem -Filter *.py)` | 通过 |
 | 全链条模拟 | `py -3 simulate_pipeline.py` | 4 步全 PASS，退出码 0 |
 | Sub2API 导入校验 | `go test ./internal/handler/admin -run TestABCardImport -count=1 -v` | 3 个用例全 `PASS`：`…PayloadCompatible`（字段/校验函数）、`…RejectsBrokenPayload`（反向）、`…DataThroughHandler`（真实 `importData` 逻辑 + stub DB） |
+| Sub2API 前端单测 | `pnpm exec vitest run src/components/admin/account/__tests__` | 8 个文件 / 41 个用例全通过（含新增 `AccountPoolInspector.spec.ts` 5 个：分组、超 5 个高亮、未绑定组、筛选、加载失败提示） |
 | Sub2API i18n | `pnpm run check:i18n` | 3 tests passed |
-| Sub2API 类型检查 | `pnpm run typecheck` | 通过 |
+| Sub2API 类型检查 | `pnpm run typecheck` | 通过（`vue-tsc --noEmit` 无输出） |
 | Sub2API 构建 | `pnpm exec vite build` | built |
 
 ## 7. 未决 / 待用户确认
@@ -154,4 +155,4 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 3. **`OPERATION_SUMMARY.md` 明文凭据**：已脱敏为占位符（卡号 → `**** **** **** 7059`，CVC → `<CVC>`，`admin_token` → `<ADMIN_TOKEN>`）；真实值请以本地 `config.json` 为准（该文件未纳入版本控制）。
 4. **真实端到端注册 / 支付**：`/backend-api/me` 的真实订阅字段结构仍未实测（校验器对未知结构返回 `unknown`）。
 5. **Docker daemon 未运行**：本机 WSL（`Ubuntu-22.04` / `docker-desktop`）为 Stopped，`docker ps` 连不上 `dockerDesktopLinuxEngine`，因此没有做「真实起 Sub2API（Postgres + Redis）→ HTTP 调导入接口 → 号池页看到账号」这一层回放。替代方案已落地：`TestABCardImportDataThroughHandler` 直接调用 Sub2API 真实的 `importData`（DB 层用仓库自带的 `stubAdminService` 顶替），验证代理创建、`proxy_key` → `ProxyID` 解析、账号字段落库入参；等 Docker 可用时再补 HTTP 层回放。
-6. **分支状态**：已推送。ABCard `fix/stability-and-ban-safety` → fork `2033121/ABCard-Auto-Registration`（7 个提交）；Sub2API `feat/account-pool-inspector` → fork `2033121/sub2api`（2 个提交，含号池检查页与 Go 导入校验测试）。尚未开 PR。
+6. **分支状态**：已推送。ABCard `fix/stability-and-ban-safety` → fork `2033121/ABCard-Auto-Registration`（9 个提交）；Sub2API `feat/account-pool-inspector` → fork `2033121/sub2api`（4 个提交：号池检查页、Go 导入校验测试、`importData` 真实路径回放、号池检查页前端单测）。尚未开 PR。
