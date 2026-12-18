@@ -21,7 +21,51 @@ import time
 import uuid
 from typing import Optional
 
+
+from http_client import DEFAULT_IMPERSONATE, user_agent_for
+
 logger = logging.getLogger(__name__)
+
+# 协议侧请求使用的 UA：与 curl_cffi 指纹版本保持一致
+_UA = user_agent_for(DEFAULT_IMPERSONATE)
+
+
+def proxy_endpoint(proxy_url: str) -> str:
+    """把 http://user:pass@host:port 转成 Chrome --proxy-server 能用的 http://host:port（不含凭据）。"""
+    if not proxy_url:
+        return ""
+    raw = str(proxy_url).strip()
+    scheme, sep, rest = raw.partition("://")
+    if not sep:
+        scheme, rest = "http", raw
+    hostport = rest.rsplit("@", 1)[-1]
+    return f"{scheme}://{hostport}"
+
+
+def proxy_credentials(proxy_url: str) -> Optional[dict]:
+    """
+    从代理 URL 里解析用户名 / 密码，供 Playwright ``page.authenticate`` 使用。
+    Chrome 的 --proxy-server 不接受内嵌凭据，带认证的住宅代理必须走这一层。
+    """
+    if not proxy_url:
+        return None
+    raw = str(proxy_url).strip()
+    _, sep, rest = raw.partition("://")
+    if not sep:
+        rest = raw
+    if "@" not in rest:
+        return None
+    userinfo, hostport = rest.rsplit("@", 1)
+    if not userinfo or not hostport:
+        return None
+    if ":" in userinfo:
+        username, password = userinfo.split(":", 1)
+    else:
+        username, password = userinfo, ""
+    if not username:
+        return None
+    from urllib.parse import unquote
+    return {"username": unquote(username), "password": unquote(password)}
 
 
 class BrowserPayment:
@@ -43,7 +87,8 @@ class BrowserPayment:
                                 billing_currency: str = "USD",
                                 workspace_name: str = "MyWorkspace",
                                 seat_quantity: int = 5,
-                                plan_type: str = "team") -> dict:
+                                plan_type: str = "team",
+                                promo_campaign_id: str = None) -> dict:
         """
         用 ChatGPT API 创建 checkout session, 返回 checkout 数据。
         这一步必须走 ChatGPT API (需要认证)。
@@ -85,10 +130,7 @@ class BrowserPayment:
             "Referer": "https://chatgpt.com/",
             "oai-device-id": did,
             "openai-sentinel-token": sentinel_token,
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _UA,
         }
         if plan_type == "plus":
             body = {
@@ -98,7 +140,7 @@ class BrowserPayment:
                     "currency": billing_currency,
                 },
                 "promo_campaign": {
-                    "promo_campaign_id": "plus-1-month-free",
+                    "promo_campaign_id": promo_campaign_id or "plus-1-month-free",
                     "is_coupon_from_query_param": False,
                 },
                 "checkout_ui_mode": "custom",
@@ -117,7 +159,7 @@ class BrowserPayment:
                 },
                 "cancel_url": "https://chatgpt.com/#team-pricing",
                 "promo_campaign": {
-                    "promo_campaign_id": "team-1-month-free",
+                    "promo_campaign_id": promo_campaign_id or "team-1-month-free",
                     "is_coupon_from_query_param": False,
                 },
                 "checkout_ui_mode": "custom",
@@ -223,7 +265,7 @@ class BrowserPayment:
             else:
                 chrome_args.append("--disable-gpu")
             if self.proxy:
-                chrome_args.append(f"--proxy-server={self.proxy}")
+                chrome_args.append(f"--proxy-server={proxy_endpoint(self.proxy)}")
             if self.headless:
                 chrome_args.append("--headless=new")
             chrome_args.append("about:blank")
@@ -255,6 +297,12 @@ class BrowserPayment:
                 context = browser.contexts[0]
                 page = context.new_page()
                 page.set_default_timeout(timeout * 1000)
+
+                # 带认证的住宅代理：Chrome --proxy-server 不接受凭据，需要 Playwright 层认证
+                _creds = proxy_credentials(self.proxy)
+                if _creds:
+                    page.authenticate(credentials=_creds)
+                    logger.info(f"[Browser] 已为代理配置认证 (user={_creds['username'][:12]})")
 
                 # 如果 headless, 通过 CDP 覆盖 User-Agent 和其他标记
                 if self.headless:
@@ -1326,7 +1374,7 @@ class BrowserPayment:
             if self.headless:
                 chrome_args.append("--headless=new")
             if self.proxy:
-                chrome_args.append(f"--proxy-server={self.proxy}")
+                chrome_args.append(f"--proxy-server={proxy_endpoint(self.proxy)}")
             chrome_args.append("about:blank")
 
             logger.info(f"[Checkout] 启动 Chrome (CDP port={cdp_port})...")
@@ -1389,6 +1437,12 @@ class BrowserPayment:
 
                 page = context.new_page()
                 page.set_default_timeout(timeout * 1000)
+
+                # 带认证的住宅代理：Chrome --proxy-server 不接受凭据，需要 Playwright 层认证
+                _creds = proxy_credentials(self.proxy)
+                if _creds:
+                    page.authenticate(credentials=_creds)
+                    logger.info(f"[Checkout] 已为代理配置认证 (user={_creds['username'][:12]})")
 
                 # Step 1: 先访问 chatgpt.com 通过 Cloudflare
                 logger.info("[Checkout] 通过 Cloudflare...")
@@ -1530,7 +1584,9 @@ class BrowserPayment:
 
                     # 检查页面是否跳转到成功页面
                     current_url = page.url
-                    if "subscribed=true" in current_url or "success" in current_url.lower():
+                    if ("subscribed=true" in current_url.lower()
+                            or re.search(r"[?&]success=(true|1)\b", current_url, re.I)
+                            or "/success" in current_url.lower()):
                         logger.info(f"[Checkout] ✅ 支付成功! URL: {current_url[:80]}")
                         return {"success": True, "step": "complete", "url": current_url}
 
@@ -1560,7 +1616,7 @@ class BrowserPayment:
                         body_text = page.evaluate("document.body.innerText.substring(0, 2000)")
                         body_lower = body_text.lower()
 
-                        if any(kw in body_lower for kw in ("payment successful", "支付成功", "successfully subscribed", "welcome to")):
+                        if any(kw in body_lower for kw in ("payment successful", "支付成功", "successfully subscribed")):
                             logger.info("[Checkout] ✅ 支付成功 (页面文本)")
                             return {"success": True, "step": "complete"}
 
@@ -1640,6 +1696,7 @@ class BrowserPayment:
         chatgpt_proxy: str = None,
         timeout: int = 120,
         plan_type: str = "team",
+        promo_campaign_id: str = None,
     ) -> dict:
         """
         完整流程: API 创建 checkout -> 浏览器中执行 Stripe 支付
@@ -1665,6 +1722,7 @@ class BrowserPayment:
             workspace_name=workspace_name,
             seat_quantity=seat_quantity,
             plan_type=plan_type,
+            promo_campaign_id=promo_campaign_id,
         )
 
         cs_id = checkout_data.get("checkout_session_id", "")

@@ -77,6 +77,100 @@ cp config.example.json config.json
 - `captcha.client_key` — YesCaptcha API Key (可选, API 模式才需要)
 - `proxy` — 代理地址（最好为住宅 IP）
 - `code_system_enabled` — 兑换码门禁开关（默认 `false`，无拦截；设为 `true` 启用）
+- `proxy_pool` — 住宅 IP 池（可选，批量注册时强烈建议开启）：
+
+```json
+{
+  "proxy_pool": {
+    "enabled": true,
+    "proxies": [],
+    "file": "proxies.txt",
+    "max_accounts_per_ip": 5,
+    "session_username_template": "{username}-session-{session}",
+    "session_ttl_minutes": 30,
+    "sticky_session": true,
+    "cooldown_seconds": 0,
+    "reset_on_exhausted": false
+  }
+}
+```
+
+  - 代理写在 `proxies.txt`（每行一个，`http://user:pass@host:port`，行尾可加 `| 3` 单独限制该 IP 的账号数）或直接写在 `proxies` 数组里。
+  - 每个 IP 最多承载 `max_accounts_per_ip` 个账号（默认 5），用满自动换下一个 IP；同一个账号的注册 → 结账 → 支付全程固定同一个 IP。
+  - 住宅代理的“会话串”用 `session_username_template`（如 `{username}-session-{session}`）实现，每个账号一个独立 session（= 固定出口 IP）。
+  - 用量记录在 `outputs/proxy_usage.json`，重启后继续累计；`python3 proxy_pool.py` 查看，`python3 proxy_pool.py --reset` 清零。
+  - 批量注册：`python3 main.py -c config.json --count 10 --delay 20`（每个 IP 用满即换，池子用满则停止）。
+
+## 产出物（每个账号）
+
+一次「注册 + 支付」成功后，`outputs/` 下会产出：
+
+| 文件 | 内容 |
+|------|------|
+| `credentials_<ts>.json` | 该账号凭证：`email` / `session_token` / `access_token` / `device_id` |
+| `all_accounts.json` | 主账号表（按 email upsert，供 `token_manager.py` 使用），支付后附带 `subscription` / `plan` |
+| `accounts.csv` | 账号摘要（token 截断显示） |
+| `history.csv` | 每次运行一行：状态、checkout session、支付状态、`subscription_state`、错误、明细文件 |
+| `success_<ts>.json` / `failed_<ts>.json` | 完整流程明细（auth + payment + subscription） |
+| `proxy_usage.json` | 住宅 IP 用量（每个 IP 已用几个账号名额） |
+| `account_ip_map.json` | **账号 ↔ 住宅 IP 固定绑定**（email → 代理 URL / session） |
+| `sub2api_import.json` | 可直接导入 Sub2API 的账号池数据（见下） |
+
+## 对接 Sub2API（账号池）
+
+[Sub2API](https://github.com/Wei-Shaw/sub2api) 用「账号 + 代理」做池子，字段来自其
+`backend/internal/handler/admin/account_data.go`。本仓库提供导出脚本：
+
+```bash
+python3 sub2api_export.py            # 读 outputs/all_accounts.json + account_ip_map.json
+# → outputs/sub2api_import.json（Sub2API 后台「账号管理 → 导入数据」直接上传）
+```
+
+- 每个账号固定绑定注册时那张住宅 IP（`account_ip_map.json`），导出时写入为独立的
+  `proxies[]` 记录（`proxy_key = protocol|host|port|username|password`）并由
+  `accounts[].proxy_key` 引用 → Sub2API 里天然就是「每个住宅 IP 固定带这几个账号」。
+- 账号写入 `platform=openai` / `type=oauth`，`credentials` 含 `access_token`、`email`、
+  `plan_type`、`expires_at`、`chatgpt_account_id`；`extra` 里附带 `abc_session_token` /
+  `abc_device_id`。
+- ABCard 没有 OAuth `refresh_token`（Sub2API 允许 accessToken-only 导入），续期方式：
+  `python3 token_manager.py --refresh-all`（默认走该账号绑定的住宅 IP）刷新 `access_token` 后，
+  重新跑 `sub2api_export.py` 并再次导入即可覆盖更新。
+- 若使用 `sub2api-state-kit` 之类的 STATE 票据插件：账号的业务出口就是导出里的 `proxy_key`，
+  与注册时同一出口 IP，复验最容易过；动态池只用于采票，不需要和业务出口一致。
+
+### 人工核对（上传前门禁）
+
+注册/支付产出的账号默认先进入待核对队列，**只有人工 approve 的账号才会被导出**：
+
+```bash
+python3 review.py sync                              # 新账号入队（pending）
+python3 review.py list                              # 查看待核对账号
+python3 review.py approve a@b.com --reviewer 张三 --note "订阅 verified"
+python3 review.py reject  c@d.com --reviewer 张三 --note "邮箱可疑"
+python3 review.py status                            # 队列统计
+python3 sub2api_export.py                           # 默认只导出 approved
+python3 sub2api_export.py --include-unreviewed      # 需要时导出全部
+```
+
+核对人 / 核对时间会写进导出账号的 `extra.abc_reviewed_by` / `extra.abc_reviewed_at`。
+
+token 续期后可以直接重新导出（默认仍只导出已核对通过的账号）：
+
+```bash
+python3 token_manager.py --refresh-all --export-sub2api
+python3 token_manager.py --refresh-all --export-sub2api --include-unreviewed
+```
+Web UI 里也有同名面板：`streamlit run ui.py` → **核对** 页签，可「同步账号到核对队列」「逐条 通过/拒绝（必须填核对人）」「导出 Sub2API 导入文件（仅已通过）」。
+
+### 全链条模拟验证
+
+```bash
+python3 simulate_pipeline.py          # 注册(mock) → 凭证+IP绑定 → 人工核对 → 导出 → Sub2API Go 校验 → 报告
+python3 simulate_pipeline.py --skip-go
+```
+
+产物在 `outputs/simulation/`（含 `pipeline_report.md`）。完整研究记录、Sub2API 字段说明、
+号池页面改造与封号风险清单见 [docs/SUB2API_PIPELINE.md](docs/SUB2API_PIPELINE.md)。
 
 ## 快速开始
 

@@ -47,6 +47,29 @@ class TeamPlanConfig:
 
 
 @dataclass
+class ProxyPoolConfig:
+    """住宅 IP 池配置：每个 IP 最多承载 N 个账号，用满后换下一个 IP"""
+    enabled: bool = False
+    # 直接内联的代理列表，或使用 file 指向的文件（默认 proxies.txt，每行一个）
+    proxies: list = field(default_factory=list)
+    file: str = "proxies.txt"
+    max_accounts_per_ip: int = 5
+    # 住宅代理会话串模板（占位符: {username} {password} {session} {ttl}），
+    # 例如 "{username}-session-{session}"；留空则直接使用原始代理 URL
+    session_username_template: str = ""
+    session_ttl_minutes: int = 30
+    # 同一账号流程复用同一个 session（= 固定出口 IP）
+    sticky_session: bool = True
+    # 同一 IP 两次使用之间的最小间隔（秒），0 = 不等待
+    cooldown_seconds: float = 0.0
+    # 所有 IP 都用满后：True = 重置计数重新轮转，False = 停止并返回 None
+    reset_on_exhausted: bool = False
+    state_file: str = "outputs/proxy_usage.json"
+    # 账号 ↔ 住宅 IP 固定绑定表（同一账号永远走同一出口 IP）
+    binding_file: str = "outputs/account_ip_map.json"
+
+
+@dataclass
 class CaptchaConfig:
     """验证码打码服务配置"""
     api_url: str = "https://api.yescaptcha.com"
@@ -62,6 +85,8 @@ class Config:
     team_plan: TeamPlanConfig = field(default_factory=TeamPlanConfig)
     captcha: CaptchaConfig = field(default_factory=CaptchaConfig)
     proxy: Optional[str] = None
+    # 住宅 IP 池（每个 IP 最多 N 个账号，用满自动换 IP）
+    proxy_pool: ProxyPoolConfig = field(default_factory=ProxyPoolConfig)
     # 已有凭证（可选，跳过注册直接支付时使用）
     session_token: Optional[str] = None
     access_token: Optional[str] = None
@@ -85,6 +110,9 @@ class Config:
             cfg.team_plan = TeamPlanConfig(**data["team_plan"])
         if "captcha" in data:
             cfg.captcha = CaptchaConfig(**data["captcha"])
+        if "proxy_pool" in data and isinstance(data["proxy_pool"], dict):
+            _known = ProxyPoolConfig.__dataclass_fields__.keys()
+            cfg.proxy_pool = ProxyPoolConfig(**{k: v for k, v in data["proxy_pool"].items() if k in _known})
         cfg.proxy = data.get("proxy")
         cfg.session_token = data.get("session_token")
         cfg.access_token = data.get("access_token")
@@ -99,6 +127,7 @@ class Config:
             "billing": self.billing.__dict__,
             "team_plan": self.team_plan.__dict__,
             "captcha": self.captcha.__dict__,
+            "proxy_pool": dict(self.proxy_pool.__dict__),
             "proxy": self.proxy,
             "session_token": self.session_token,
             "access_token": self.access_token,

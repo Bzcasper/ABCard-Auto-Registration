@@ -31,6 +31,8 @@ logs/
 
 # 配置 (包含密钥)
 config.json
+# 住宅代理列表（含凭据）
+proxies.txt
 
 # 数据库
 data.db

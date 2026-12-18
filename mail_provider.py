@@ -64,14 +64,32 @@ class MailProvider:
             return resp.json().get("results", [])
         return []
 
-    @staticmethod
-    def _extract_otp(content: str) -> str | None:
-        """从邮件内容中提取 OTP"""
-        patterns = [r"代码为\s*(\d{6})", r"code is\s*(\d{6})", r"(\d{6})"]
-        for pattern in patterns:
-            matches = re.findall(pattern, content)
-            if matches:
-                return matches[0]
+    _OTP_CONTEXT_PATTERNS = (
+        r"(?:代码|验证码)\s*(?:为|是)?\s*[:：]?\s*(\d{6})",
+        r"(?:code|verification\s+code|otp)\s*(?:is)?\s*[:：]?\s*(\d{6})",
+    )
+    _OTP_DIGITS = re.compile(r"\b(\d{6})\b")
+    _OTP_CONTEXT_HINT = re.compile(r"代码|验证码|code|verification|otp", re.IGNORECASE)
+
+    @classmethod
+    def _extract_otp(cls, content: str) -> str | None:
+        """从邮件内容中提取 6 位 OTP。
+
+        先按上下文匹配（code is / 代码为 / 验证码: ...），再退化到
+        含上下文关键词的行里的 6 位数字，避免把邮件里的日期、编号等
+        其它 6 位数字误当成验证码。
+        """
+        if not content:
+            return None
+        for pattern in cls._OTP_CONTEXT_PATTERNS:
+            m = re.search(pattern, content, re.IGNORECASE)
+            if m:
+                return m.group(1)
+        for line in content.splitlines():
+            if cls._OTP_CONTEXT_HINT.search(line):
+                m = cls._OTP_DIGITS.search(line)
+                if m:
+                    return m.group(1)
         return None
 
     def wait_for_otp(self, email: str, timeout: int = 120) -> str:
@@ -88,5 +106,5 @@ class MailProvider:
                     if otp:
                         logger.info(f"收到 OTP: {otp}")
                         return otp
-            time.sleep(3)
+            time.sleep(3 + random.uniform(0.5, 2.0))
         raise TimeoutError(f"等待 OTP 超时 ({timeout}s)")

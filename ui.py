@@ -19,6 +19,7 @@ from mail_provider import MailProvider
 from auth_flow import AuthFlow, AuthResult
 from payment_flow import PaymentFlow
 from logger import ResultStore
+from proxy_pool import ProxyPool
 from database import init_db
 from code_manager import validate_code, reserve_use, complete_use, update_execution, get_code_history, get_code_info
 
@@ -597,6 +598,14 @@ if dev_mode:
 
 with proxy_col:
     proxy = st.text_input("代理", placeholder="http://127.0.0.1:7897", key="w_proxy")
+    use_pool = st.checkbox("住宅 IP 池轮换", value=False, key="w_use_pool",
+                            help="从 proxies.txt 读取住宅代理；每个 IP 用满 N 个账号后自动换下一个 IP")
+    if use_pool:
+        _pc1, _pc2 = st.columns(2)
+        pool_max = _pc1.number_input("每 IP 最多账号", min_value=1, max_value=50, value=5, key="w_pool_max")
+        pool_file = _pc2.text_input("池文件", value="proxies.txt", key="w_pool_file")
+    else:
+        pool_max, pool_file = 5, "proxies.txt"
 
 # ── 已有账号选择 / Token 输入 ──
 cred_email = ""
@@ -850,7 +859,7 @@ if do_register: steps_list.append("注册")
 if do_checkout: steps_list.append("Checkout")
 if do_payment: steps_list.append("支付")
 
-tab_run, tab_accounts, tab_history = st.tabs(["执行", "账号", "历史"])
+tab_run, tab_accounts, tab_history, tab_review = st.tabs(["执行", "账号", "历史", "核对"])
 
 # 日志关键词 → 进度百分比映射
 _PROGRESS_KEYWORDS = [
@@ -896,9 +905,23 @@ def _calc_progress_pct():
 
 def _run_flow_thread(rd, cs):
     """在后台线程中执行完整流程 (cs = config_snapshot)"""
+    pool = None
+    lease = None
     try:
         cfg = Config()
         cfg.proxy = cs["proxy"]
+        if cs.get("use_pool"):
+            cfg.proxy_pool.enabled = True
+            cfg.proxy_pool.file = cs.get("pool_file") or "proxies.txt"
+            cfg.proxy_pool.max_accounts_per_ip = int(cs.get("pool_max") or 5)
+            pool = ProxyPool.from_config(cfg)
+            if pool is None:
+                raise RuntimeError("住宅 IP 池为空：请检查 proxies.txt 里的代理")
+            lease = pool.acquire()
+            if lease is None:
+                raise RuntimeError("住宅 IP 池已用满（每个 IP 都达到账号上限），可执行 python proxy_pool.py --reset 重置")
+            cfg.proxy = lease.url
+            rd["proxy_label"] = lease.label
         cfg.mail.email_domain = cs["mail_domain"]
         cfg.mail.worker_domain = cs["mail_worker"]
         cfg.mail.admin_token = cs["mail_token"]
@@ -973,16 +996,28 @@ def _run_flow_thread(rd, cs):
                     billing_email=auth_result.email, billing_currency=cs["currency"],
                     chatgpt_proxy=cfg.proxy, timeout=120,
                     plan_type=cs["plan_type"],
+                    promo_campaign_id=cs.get("promo_campaign") or None,
                 )
                 rd["checkout_data"] = br.get("checkout_data")
                 rd["checkout_session_id"] = br.get("checkout_data", {}).get("checkout_session_id", "")
                 rd["success"] = br.get("success", False)
                 rd["error"] = br.get("error", "")
                 rd["confirm_response"] = br
+                if rd["success"]:
+                    try:
+                        from http_client import create_http_session
+                        from subscription_check import check_subscription
+                        _s = create_http_session(proxy=cfg.proxy)
+                        _s.cookies.set("__Secure-next-auth.session-token", auth_result.session_token, domain=".chatgpt.com")
+                        if auth_result.device_id:
+                            _s.cookies.set("oai-did", auth_result.device_id, domain=".chatgpt.com")
+                        rd["subscription_check"] = check_subscription(_s)
+                    except Exception as _se:
+                        rd["subscription_check"] = {"state": "unknown", "error": str(_se)}
 
             else:
                 cfg.billing.email = auth_result.email
-                pf = PaymentFlow(cfg, auth_result)
+                pf = PaymentFlow(cfg, auth_result, stripe_proxy=cfg.proxy)
                 if af: pf.session = af.session
                 cs_id = pf.create_checkout_session()
                 rd["checkout_session_id"] = cs_id
@@ -997,6 +1032,9 @@ def _run_flow_thread(rd, cs):
                     rd["confirm_response"] = pay.confirm_response
                     rd["success"] = pay.success
                     rd["error"] = pay.error
+                    rd["pi_status"] = pay.pi_status
+                    if pay.success or pay.pi_status in ("succeeded", "processing"):
+                        rd["subscription_check"] = pf.verify_subscription()
                 else:
                     rd["success"] = True
         elif cs["do_register"]:
@@ -1006,6 +1044,12 @@ def _run_flow_thread(rd, cs):
         rd["error"] = str(e)
         logging.getLogger("ui").error(f"EXCEPTION: {traceback.format_exc()}")
     finally:
+        if pool is not None and lease is not None:
+            pool.report(lease, success=bool(rd.get("email")))
+            if rd.get("email"):
+                pool.bind(rd["email"], lease)
+            else:
+                pool.refund(lease)
         rd["_done"] = True
 
     try:
@@ -1013,8 +1057,9 @@ def _run_flow_thread(rd, cs):
         store.save_result(rd, "ui_run")
         if rd.get("email"):
             store.append_history(email=rd["email"], status="ui_run",
-                                 checkout_session_id=rd.get("checkout_session_id", ""),
+                                 checkout_session_id=rd.get("checkout_session_id", "") or "",
                                  payment_status=rd.get("confirm_status", ""),
+                                 subscription_state=(rd.get("subscription_check") or {}).get("state", ""),
                                  error=rd.get("error", ""))
     except Exception:
         pass
@@ -1082,6 +1127,7 @@ with tab_run:
 
         st.session_state._flow_config = {
             "proxy": proxy or None,
+            "use_pool": use_pool, "pool_max": int(pool_max), "pool_file": pool_file,
             "mail_domain": mail_domain, "mail_worker": mail_worker, "mail_token": mail_token,
             "workspace_name": workspace_name, "seat_quantity": seat_quantity, "promo_campaign": promo_campaign,
             "plan_type": plan_type,
@@ -1261,4 +1307,98 @@ with tab_history:
         st.info("暂无执行历史")
 
     if st.button("刷新", key="ref_hist"):
+        st.rerun()
+
+
+# ════════════════════════════════════════
+# Tab: 人工核对（产出 → 核对 → 导出 Sub2API）
+# ════════════════════════════════════════
+with tab_review:
+    from review import (
+        STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED,
+        approve as review_approve, display_rows, entries_with_status,
+        load_queue, reject as review_reject, save_queue, summary, sync_from_accounts,
+    )
+    from sub2api_export import export_sub2api
+
+    _out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+    _accounts_file = os.path.join(_out_dir, "all_accounts.json")
+    _queue_file = os.path.join(_out_dir, "review_queue.json")
+    _binding_file = os.path.join(_out_dir, "account_ip_map.json")
+    _export_file = os.path.join(_out_dir, "sub2api_import.json")
+
+    _rc1, _rc2 = st.columns(2)
+    if _rc1.button("同步账号到核对队列", key="review_sync", use_container_width=True):
+        sync_from_accounts(_accounts_file, _queue_file)
+        st.rerun()
+    if _rc2.button("导出 Sub2API 导入文件（仅已通过）", key="review_export", use_container_width=True):
+        try:
+            _exported = export_sub2api(
+                accounts_file=_accounts_file,
+                binding_file=_binding_file,
+                out_file=_export_file,
+                review_file=_queue_file,
+                only_approved=True,
+            )
+            st.success(f"已导出: {_exported}")
+        except Exception as _exp_err:
+            st.error(f"导出失败: {_exp_err}")
+
+    _queue = load_queue(_queue_file)
+    _sum = summary(_queue)
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric("待核对", _sum.get(STATUS_PENDING, 0))
+    _m2.metric("已通过", _sum.get(STATUS_APPROVED, 0))
+    _m3.metric("已拒绝", _sum.get(STATUS_REJECTED, 0))
+    _m4.metric("队列总数", _sum.get("total", 0))
+
+    _review_rows = display_rows(_queue)
+    if _review_rows:
+        import pandas as pd
+        st.dataframe(
+            pd.DataFrame([{
+                "邮箱": r["email"],
+                "计划": r["plan"],
+                "订阅状态": r["subscription_state"],
+                "出口 IP": r["proxy_label"],
+                "结论": r["status_label"],
+                "核对人": r["reviewer"],
+                "备注": r["note"],
+            } for r in _review_rows]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        _pending_entries = entries_with_status(_queue, STATUS_PENDING)
+        if _pending_entries:
+            st.markdown("**逐条核对**（核对人会写进导出账号的 `extra.abc_reviewed_by`）")
+            _who = st.text_input("核对人", key="review_who", value="")
+            for _entry in _pending_entries:
+                _email = _entry.get("email", "")
+                with st.expander(
+                    f"{_email} · {_entry.get('plan') or '-'} · {_entry.get('subscription_state') or '-'}",
+                    expanded=False,
+                ):
+                    _note = st.text_input("备注 / 拒绝原因", key=f"review_note_{_email}")
+                    _b1, _b2 = st.columns(2)
+                    if _b1.button("✅ 通过", key=f"review_ok_{_email}", use_container_width=True):
+                        if not _who.strip():
+                            st.warning("请先填写核对人")
+                        else:
+                            review_approve(_queue, _email, _who.strip(), _note)
+                            save_queue(_queue, _queue_file)
+                            st.rerun()
+                    if _b2.button("❌ 拒绝", key=f"review_no_{_email}", use_container_width=True):
+                        if not _who.strip():
+                            st.warning("请先填写核对人")
+                        else:
+                            review_reject(_queue, _email, _who.strip(), _note)
+                            save_queue(_queue, _queue_file)
+                            st.rerun()
+        else:
+            st.caption("没有待核对的账号")
+    else:
+        st.info("核对队列为空。执行注册后点「同步账号到核对队列」。")
+
+    if st.button("刷新", key="ref_review"):
         st.rerun()

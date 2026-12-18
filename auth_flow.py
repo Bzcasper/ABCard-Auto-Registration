@@ -9,13 +9,14 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
 from typing import Optional
 from urllib.parse import urlparse, parse_qs, urljoin
 
 from config import Config
 from mail_provider import MailProvider
-from http_client import create_http_session
+from http_client import create_http_session, user_agent_for, human_pause
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,8 @@ class AuthFlow:
 
     def __init__(self, config: Config):
         self.config = config
-        self._impersonate_candidates = ["chrome136", "chrome124", "chrome120"]
+        # 保持 TLS 指纹与 UA 同版本：见 http_client.user_agent_for
+        self._impersonate_candidates = ["chrome142", "chrome136", "chrome124"]
         self._impersonate_idx = 0
         self.session = create_http_session(
             proxy=config.proxy,
@@ -81,11 +83,57 @@ class AuthFlow:
             "Accept": "application/json",
             "Referer": referer,
             "Origin": "https://chatgpt.com",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+            "User-Agent": user_agent_for(
+                self._impersonate_candidates[self._impersonate_idx]
             ),
         }
+
+    # 注册资料随机化：避免所有账号都用同一姓名/生日组合
+    _ACCOUNT_NAMES = (
+        "Alex", "Jordan", "Taylor", "Morgan", "Casey", "Riley", "Avery",
+        "Quinn", "Cameron", "Logan", "Parker", "Reese", "Rowan", "Elliot",
+        "Jamie", "Drew", "Skyler", "Emerson", "Sawyer", "Harper",
+    )
+
+    _TRANSIENT_STATUS = (429, 500, 502, 503, 504)
+
+    def _post_with_retries(self, url: str, *, headers: dict, retries: int = 2, **kwargs):
+        """对瞬时故障（429/5xx/连接异常）做有限重试，避免一次抖动就丢弃整个注册进度。"""
+        last_exc = None
+        for attempt in range(retries + 1):
+            try:
+                resp = self.session.post(url, headers=headers, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if self._is_tls_error(exc):
+                    if self._rotate_impersonate_session():
+                        headers["User-Agent"] = user_agent_for(
+                            self._impersonate_candidates[self._impersonate_idx]
+                        )
+                        continue
+                    raise
+                if attempt >= retries:
+                    raise
+                human_pause(1.5, 4.0)
+                continue
+
+            if resp.status_code in self._TRANSIENT_STATUS and attempt < retries:
+                raw_wait = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+                try:
+                    wait = float(raw_wait) if raw_wait else float((attempt + 1) * 3)
+                except (TypeError, ValueError):
+                    wait = float((attempt + 1) * 3)
+                wait = min(wait, 30.0)
+                logger.warning(
+                    f"{url} 返回 {resp.status_code}，{wait:.0f}s 后重试 ({attempt + 1}/{retries})"
+                )
+                time.sleep(wait)
+                continue
+            return resp
+
+        if last_exc:
+            raise last_exc
+        raise RuntimeError(f"请求失败: {url}")
 
     # ── Step 1: 检查代理连通性 ──
     def check_proxy(self) -> bool:
@@ -249,7 +297,7 @@ class AuthFlow:
         headers = self._common_headers("https://auth.openai.com/create-account")
         headers["Content-Type"] = "application/json"
         headers["openai-sentinel-token"] = sentinel_token
-        resp = self.session.post(
+        resp = self._post_with_retries(
             "https://auth.openai.com/api/accounts/authorize/continue",
             headers=headers,
             json={
@@ -268,7 +316,7 @@ class AuthFlow:
         logger.info("[6/10] 发送 OTP...")
         headers = self._common_headers("https://auth.openai.com/create-account/password")
         headers["Content-Type"] = "application/json"
-        resp = self.session.post(
+        resp = self._post_with_retries(
             "https://auth.openai.com/api/accounts/passwordless/send-otp",
             headers=headers,
             json={},
@@ -283,7 +331,7 @@ class AuthFlow:
         logger.info("[7/10] 验证 OTP...")
         headers = self._common_headers("https://auth.openai.com/email-verification")
         headers["Content-Type"] = "application/json"
-        resp = self.session.post(
+        resp = self._post_with_retries(
             "https://auth.openai.com/api/accounts/email-otp/validate",
             headers=headers,
             json={"code": otp_code},
@@ -298,9 +346,9 @@ class AuthFlow:
         logger.info("[8/10] 创建账户...")
         headers = self._common_headers("https://auth.openai.com/about-you")
         headers["Content-Type"] = "application/json"
-        name = "Neo"
-        birthdate = f"{random.randint(1985, 2000)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
-        resp = self.session.post(
+        name = random.choice(self._ACCOUNT_NAMES)
+        birthdate = f"{random.randint(1972, 2004)}-{random.randint(1, 12):02d}-{random.randint(1, 28):02d}"
+        resp = self._post_with_retries(
             "https://auth.openai.com/api/accounts/create_account",
             headers=headers,
             json={"name": name, "birthdate": birthdate},
@@ -470,20 +518,28 @@ class AuthFlow:
         email = mail_provider.create_mailbox()
         self.result.email = email
 
-        # 登录/注册链路
+        # 登录/注册链路（步骤间加随机停顿，避免固定节奏的机械请求）
         csrf_token = self.get_csrf_token()
+        human_pause(0.6, 1.8)
         auth_url = self.get_auth_url(csrf_token)
+        human_pause(0.8, 2.4)
         device_id = self.auth_oauth_init(auth_url)
+        human_pause(0.6, 2.0)
         sentinel = self.get_sentinel_token(device_id)
+        human_pause(0.8, 2.2)
         self.signup(email, sentinel)
+        human_pause(1.0, 3.0)
         self.send_otp()
 
         # 等待 OTP
         otp_code = mail_provider.wait_for_otp(email)
+        human_pause(1.0, 3.0)
         self.verify_otp(otp_code)
+        human_pause(0.8, 2.4)
 
         # 创建账户 & 重定向
         continue_url = self.create_account()
+        human_pause(0.8, 2.4)
         callback_url, final_url = self.follow_redirect_chain(continue_url)
 
         # 获取 session
