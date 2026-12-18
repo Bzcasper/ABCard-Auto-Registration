@@ -18,9 +18,12 @@
    approve 3 个、reject 1 个、留 1 个 pending。
 3. **导出**：`export_sub2api(only_approved=True)` → `sub2api_import.json`，
    断言只有 3 个 approved 账号、每个账号都有 proxy_key 与 abc_reviewed_by。
-4. **Sub2API 校验**：调用 Sub2API 仓库里的 Go 测试
-   `TestABCardImportPayloadCompatible`（内部用 `validateDataHeader` / `validateDataProxy` /
-   `validateDataAccount` / `buildProxyKey` 校验同一份 JSON）。
+4. **Sub2API 校验**：调用 Sub2API 仓库里的 Go 测试：
+   - `TestABCardImportPayloadCompatible`：用 `validateDataHeader` / `validateDataProxy` /
+     `validateDataAccount` / `buildProxyKey` 逐条校验同一份 JSON；
+   - `TestABCardImportRejectsBrokenPayload`：反向用例，证明校验确实生效；
+   - `TestABCardImportDataThroughHandler`：直接调 Sub2API 真实的 `importData`（DB 层用
+     `stubAdminService` 顶替），确认代理与账号都能建出来且 `proxy_key` 解析到 `ProxyID`。
 5. **报告**：`<out-dir>/pipeline_report.json` + `pipeline_report.md`。
 """
 import argparse
@@ -294,7 +297,12 @@ def step_sub2api_go_validate(state: Dict[str, object], sub2api_repo: str) -> dic
     tail = "\n".join((proc.stdout or "").splitlines()[-25:])
     err_tail = "\n".join((proc.stderr or "").splitlines()[-15:])
     return {
-        "ok": proc.returncode == 0 and "TestABCardImportPayloadCompatible" in (proc.stdout or ""),
+        "ok": proc.returncode == 0 and all(
+            name in (proc.stdout or "")
+            for name in ("TestABCardImportPayloadCompatible",
+                         "TestABCardImportRejectsBrokenPayload",
+                         "TestABCardImportDataThroughHandler")
+        ),
         "command": " ".join(cmd),
         "cwd": backend,
         "returncode": proc.returncode,
