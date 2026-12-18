@@ -1067,5 +1067,46 @@ class TestPipelineGlue(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestReviewDisplayRows(unittest.TestCase):
+    """UI「核对」页表格数据：只带核对字段、不含 token"""
+
+    def test_display_rows_shape_and_labels(self):
+        from review import (approve, display_rows, enqueue_accounts, reject)
+        accounts = [
+            {"email": "a@x.com", "access_token": "SECRET-A", "subscription": {"plan": "plus"},
+             "subscription_state": "verified", "proxy_label": "http://u:***@gw:8000"},
+            {"email": "b@x.com", "access_token": "SECRET-B"},
+            {"email": "c@x.com", "access_token": "SECRET-C"},
+        ]
+        q = enqueue_accounts(accounts)
+        approve(q, "a@x.com", "张三", "订阅已验证")
+        reject(q, "b@x.com", "张三", "邮箱可疑")
+
+        rows = display_rows(q)
+        self.assertEqual([r["email"] for r in rows], ["a@x.com", "b@x.com", "c@x.com"])
+        by_email = {r["email"]: r for r in rows}
+        self.assertEqual(by_email["a@x.com"]["status"], "approved")
+        self.assertEqual(by_email["a@x.com"]["status_label"], "✅ 通过")
+        self.assertEqual(by_email["a@x.com"]["reviewer"], "张三")
+        self.assertEqual(by_email["a@x.com"]["plan"], "plus")
+        self.assertEqual(by_email["a@x.com"]["subscription_state"], "verified")
+        self.assertEqual(by_email["a@x.com"]["proxy_label"], "http://u:***@gw:8000")
+        self.assertEqual(by_email["b@x.com"]["status_label"], "❌ 拒绝")
+        self.assertEqual(by_email["c@x.com"]["status"], "pending")
+        self.assertEqual(by_email["c@x.com"]["status_label"], "⏳ 待核对")
+        self.assertEqual(by_email["c@x.com"]["plan"], "-")
+        # 展示行里不能带出 token
+        for r in rows:
+            self.assertNotIn("SECRET", json.dumps(r, ensure_ascii=False))
+
+    def test_ui_exposes_review_tab(self):
+        """Streamlit 界面里有「核对」页，且引用 review / sub2api_export 的入口"""
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.py"), encoding="utf-8").read()
+        self.assertIn('st.tabs(["执行", "账号", "历史", "核对"])', src)
+        self.assertIn("with tab_review:", src)
+        self.assertIn("sync_from_accounts(", src)
+        self.assertIn("export_sub2api(", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

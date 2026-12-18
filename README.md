@@ -160,6 +160,8 @@ token 续期后可以直接重新导出（默认仍只导出已核对通过的�
 python3 token_manager.py --refresh-all --export-sub2api
 python3 token_manager.py --refresh-all --export-sub2api --include-unreviewed
 ```
+Web UI 里也有同名面板：`streamlit run ui.py` → **核对** 页签，可「同步账号到核对队列」「逐条 通过/拒绝（必须填核对人）」「导出 Sub2API 导入文件（仅已通过）」。
+
 ### 全链条模拟验证
 
 ```bash

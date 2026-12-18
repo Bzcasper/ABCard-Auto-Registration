@@ -95,6 +95,7 @@ py -3 sub2api_export.py --include-unreviewed   # 需要时导出全部
 - 队列文件：`outputs/review_queue.json`（`{version, updated_at, accounts: {"<email>": {...}}}`）。
 - 再次 `sync` 不会覆盖已有人工结论（approved/rejected 保留），只刷新 plan / subscription_state / proxy_label 快照。
 - 导出时核对人 / 核对时间写进账号 `extra.abc_reviewed_by` / `extra.abc_reviewed_at`，便于在 Sub2API 里追溯。
+- Web UI 同名面板：`streamlit run ui.py` → 「核对」页签（同步队列 / 逐条通过·拒绝 / 导出仅 approved），表格数据由 `review.display_rows()` 提供（不含 token）。
 - `main.py --count N` 批量跑完会自动 `sync` + 导出，并打印「待核对 / 已通过 / 已拒绝」计数与核对命令提示。
 - token 续期后重新导出（默认仍只导出 approved）：`py -3 token_manager.py --refresh-all --export-sub2api`（`--include-unreviewed` 可导出全部）。
 
@@ -139,7 +140,7 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
-| ABCard 单测 | `py -3 test_all.py` | `Ran 70 tests ... OK` |
+| ABCard 单测 | `py -3 test_all.py` | `Ran 72 tests ... OK` |
 | ABCard 语法 | `py -3 -m py_compile (Get-ChildItem -Filter *.py)` | 通过 |
 | 全链条模拟 | `py -3 simulate_pipeline.py` | 4 步全 PASS，退出码 0 |
 | Sub2API 导入校验 | `go test ./internal/handler/admin -run TestABCardImport -count=1 -v` | 3 个用例全 `PASS`：`…PayloadCompatible`（字段/校验函数）、`…RejectsBrokenPayload`（反向）、`…DataThroughHandler`（真实 `importData` 逻辑 + stub DB） |

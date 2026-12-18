@@ -859,7 +859,7 @@ if do_register: steps_list.append("注册")
 if do_checkout: steps_list.append("Checkout")
 if do_payment: steps_list.append("支付")
 
-tab_run, tab_accounts, tab_history = st.tabs(["执行", "账号", "历史"])
+tab_run, tab_accounts, tab_history, tab_review = st.tabs(["执行", "账号", "历史", "核对"])
 
 # 日志关键词 → 进度百分比映射
 _PROGRESS_KEYWORDS = [
@@ -1307,4 +1307,98 @@ with tab_history:
         st.info("暂无执行历史")
 
     if st.button("刷新", key="ref_hist"):
+        st.rerun()
+
+
+# ════════════════════════════════════════
+# Tab: 人工核对（产出 → 核对 → 导出 Sub2API）
+# ════════════════════════════════════════
+with tab_review:
+    from review import (
+        STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED,
+        approve as review_approve, display_rows, entries_with_status,
+        load_queue, reject as review_reject, save_queue, summary, sync_from_accounts,
+    )
+    from sub2api_export import export_sub2api
+
+    _out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+    _accounts_file = os.path.join(_out_dir, "all_accounts.json")
+    _queue_file = os.path.join(_out_dir, "review_queue.json")
+    _binding_file = os.path.join(_out_dir, "account_ip_map.json")
+    _export_file = os.path.join(_out_dir, "sub2api_import.json")
+
+    _rc1, _rc2 = st.columns(2)
+    if _rc1.button("同步账号到核对队列", key="review_sync", use_container_width=True):
+        sync_from_accounts(_accounts_file, _queue_file)
+        st.rerun()
+    if _rc2.button("导出 Sub2API 导入文件（仅已通过）", key="review_export", use_container_width=True):
+        try:
+            _exported = export_sub2api(
+                accounts_file=_accounts_file,
+                binding_file=_binding_file,
+                out_file=_export_file,
+                review_file=_queue_file,
+                only_approved=True,
+            )
+            st.success(f"已导出: {_exported}")
+        except Exception as _exp_err:
+            st.error(f"导出失败: {_exp_err}")
+
+    _queue = load_queue(_queue_file)
+    _sum = summary(_queue)
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric("待核对", _sum.get(STATUS_PENDING, 0))
+    _m2.metric("已通过", _sum.get(STATUS_APPROVED, 0))
+    _m3.metric("已拒绝", _sum.get(STATUS_REJECTED, 0))
+    _m4.metric("队列总数", _sum.get("total", 0))
+
+    _review_rows = display_rows(_queue)
+    if _review_rows:
+        import pandas as pd
+        st.dataframe(
+            pd.DataFrame([{
+                "邮箱": r["email"],
+                "计划": r["plan"],
+                "订阅状态": r["subscription_state"],
+                "出口 IP": r["proxy_label"],
+                "结论": r["status_label"],
+                "核对人": r["reviewer"],
+                "备注": r["note"],
+            } for r in _review_rows]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        _pending_entries = entries_with_status(_queue, STATUS_PENDING)
+        if _pending_entries:
+            st.markdown("**逐条核对**（核对人会写进导出账号的 `extra.abc_reviewed_by`）")
+            _who = st.text_input("核对人", key="review_who", value="")
+            for _entry in _pending_entries:
+                _email = _entry.get("email", "")
+                with st.expander(
+                    f"{_email} · {_entry.get('plan') or '-'} · {_entry.get('subscription_state') or '-'}",
+                    expanded=False,
+                ):
+                    _note = st.text_input("备注 / 拒绝原因", key=f"review_note_{_email}")
+                    _b1, _b2 = st.columns(2)
+                    if _b1.button("✅ 通过", key=f"review_ok_{_email}", use_container_width=True):
+                        if not _who.strip():
+                            st.warning("请先填写核对人")
+                        else:
+                            review_approve(_queue, _email, _who.strip(), _note)
+                            save_queue(_queue, _queue_file)
+                            st.rerun()
+                    if _b2.button("❌ 拒绝", key=f"review_no_{_email}", use_container_width=True):
+                        if not _who.strip():
+                            st.warning("请先填写核对人")
+                        else:
+                            review_reject(_queue, _email, _who.strip(), _note)
+                            save_queue(_queue, _queue_file)
+                            st.rerun()
+        else:
+            st.caption("没有待核对的账号")
+    else:
+        st.info("核对队列为空。执行注册后点「同步账号到核对队列」。")
+
+    if st.button("刷新", key="ref_review"):
         st.rerun()

@@ -215,6 +215,31 @@ def entries_with_status(queue: dict, status: str = STATUS_PENDING) -> List[dict]
     return out
 
 
+REVIEW_STATUS_LABELS = {
+    STATUS_PENDING: "⏳ 待核对",
+    STATUS_APPROVED: "✅ 通过",
+    STATUS_REJECTED: "❌ 拒绝",
+}
+
+
+def display_rows(queue: dict) -> List[dict]:
+    """给 UI / CLI 表格用的展示行（不含 token，只带核对需要的字段）。"""
+    rows: List[dict] = []
+    for entry in entries_with_status(queue, "all"):
+        status = str(entry.get("status") or "")
+        rows.append({
+            "email": entry.get("email", ""),
+            "plan": entry.get("plan", "") or "-",
+            "subscription_state": entry.get("subscription_state", "") or "-",
+            "proxy_label": entry.get("proxy_label", "") or "-",
+            "status": status,
+            "status_label": REVIEW_STATUS_LABELS.get(status, status),
+            "reviewer": entry.get("reviewer", "") or "-",
+            "note": entry.get("note", "") or "",
+        })
+    return rows
+
+
 def approved_emails(queue: dict) -> Set[str]:
     return {k for k, v in ((queue or {}).get("accounts", {}) or {}).items()
             if isinstance(v, dict) and v.get("status") == STATUS_APPROVED}
