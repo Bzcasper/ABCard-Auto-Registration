@@ -156,4 +156,4 @@ py -3 simulate_pipeline.py --sub2api-repo D:\pi\test\sub2api
 3. **`OPERATION_SUMMARY.md` 明文凭据**：已脱敏为占位符（卡号 → `**** **** **** 7059`，CVC → `<CVC>`，`admin_token` → `<ADMIN_TOKEN>`）；真实值请以本地 `config.json` 为准（该文件未纳入版本控制）。
 4. **真实端到端注册 / 支付**：`/backend-api/me` 的真实订阅字段结构仍未实测（校验器对未知结构返回 `unknown`）。
 5. **Docker daemon 未运行**：本机 WSL（`Ubuntu-22.04` / `docker-desktop`）为 Stopped，`docker ps` 连不上 `dockerDesktopLinuxEngine`，因此没有做「真实起 Sub2API（Postgres + Redis）→ HTTP 调导入接口 → 号池页看到账号」这一层回放。替代方案已落地：`TestABCardImportDataThroughHandler` 直接调用 Sub2API 真实的 `importData`（DB 层用仓库自带的 `stubAdminService` 顶替），验证代理创建、`proxy_key` → `ProxyID` 解析、账号字段落库入参；等 Docker 可用时再补 HTTP 层回放。
-6. **分支状态**：已推送。ABCard `fix/stability-and-ban-safety` → fork `2033121/ABCard-Auto-Registration`（9 个提交）；Sub2API `feat/account-pool-inspector` → fork `2033121/sub2api`（4 个提交：号池检查页、Go 导入校验测试、`importData` 真实路径回放、号池检查页前端单测）。尚未开 PR。
+6. **分支状态**：已推送并开 PR。ABCard `fix/stability-and-ban-safety` → fork `2033121/ABCard-Auto-Registration`（11 个提交），PR https://github.com/Bzcasper/ABCard-Auto-Registration/pull/1 ；Sub2API `feat/account-pool-inspector` → fork `2033121/sub2api`（4 个提交），PR https://github.com/Wei-Shaw/sub2api/pull/9542 。
