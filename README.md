@@ -154,6 +154,12 @@ python3 sub2api_export.py --include-unreviewed      # 需要时导出全部
 
 核对人 / 核对时间会写进导出账号的 `extra.abc_reviewed_by` / `extra.abc_reviewed_at`。
 
+token 续期后可以直接重新导出（默认仍只导出已核对通过的账号）：
+
+```bash
+python3 token_manager.py --refresh-all --export-sub2api
+python3 token_manager.py --refresh-all --export-sub2api --include-unreviewed
+```
 ### 全链条模拟验证
 
 ```bash

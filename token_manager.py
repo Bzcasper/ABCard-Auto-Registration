@@ -390,6 +390,26 @@ class TokenManager:
         return self.refresh_all_if_needed(proxy=proxy)
 
 
+def _export_for_sub2api(credentials_path, include_unreviewed: bool = False) -> str:
+    """
+    续期后重新导出 Sub2API 导入文件（放在 all_accounts.json 同目录）。
+    默认只导出人工核对通过的账号；文件不存在时静默跳过，不打断 token 刷新结果。
+    """
+    import os
+    from sub2api_export import export_sub2api
+
+    out_dir = os.path.dirname(os.path.abspath(str(credentials_path))) or "outputs"
+    path = export_sub2api(
+        accounts_file=str(credentials_path),
+        binding_file=os.path.join(out_dir, "account_ip_map.json"),
+        out_file=os.path.join(out_dir, "sub2api_import.json"),
+        review_file=os.path.join(out_dir, "review_queue.json"),
+        only_approved=not include_unreviewed,
+    )
+    print(f"Sub2API 导入文件已刷新: {path}")
+    return path
+
+
 # CLI entry point
 if __name__ == "__main__":
     import argparse
@@ -399,6 +419,10 @@ if __name__ == "__main__":
     parser.add_argument("--validate", action="store_true", help="Validate all accounts")
     parser.add_argument("--email", type=str, help="Specific email to process")
     parser.add_argument("--proxy", type=str, help="Proxy URL")
+    parser.add_argument("--export-sub2api", action="store_true",
+                        help="刷新后重新导出 outputs/sub2api_import.json（只导出已核对通过的账号）")
+    parser.add_argument("--include-unreviewed", action="store_true",
+                        help="配合 --export-sub2api：忽略人工核对队列，导出全部账号")
     args = parser.parse_args()
     
     logging.basicConfig(level=logging.INFO)
@@ -433,3 +457,7 @@ if __name__ == "__main__":
     
     else:
         print("No action specified. Use --refresh-all, --validate, or --email")
+
+    # 续期后重新导出 Sub2API 导入文件（默认仍只导出人工核对通过的账号）
+    if args.export_sub2api:
+        _export_for_sub2api(tm.credentials_path, include_unreviewed=args.include_unreviewed)

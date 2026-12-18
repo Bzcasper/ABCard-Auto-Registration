@@ -988,5 +988,84 @@ class TestBrowserProxyAuth(unittest.TestCase):
         self.assertEqual(creds, {"username": "u-session-1234", "password": "pw"})
 
 
+class TestPipelineGlue(unittest.TestCase):
+    """token 续期后重新导出 + 全链条模拟脚本可跑"""
+
+    def _jwt(self, plan="plus", account_id="acc_1", exp=4102444800):
+        import jwt
+        return jwt.encode(
+            {
+                "exp": exp,
+                "https://api.openai.com/auth": {
+                    "chatgpt_plan_type": plan,
+                    "chatgpt_account_id": account_id,
+                },
+            },
+            "secret-key-for-tests-at-least-32-bytes",
+            algorithm="HS256",
+        )
+
+    def test_export_for_sub2api_after_token_refresh(self):
+        import shutil
+        import tempfile
+        from review import approve, enqueue_accounts, reject, save_queue
+        from token_manager import _export_for_sub2api
+        tmp = tempfile.mkdtemp()
+        try:
+            at = self._jwt()
+            accounts = [
+                {"email": "ok@x.com", "access_token": at, "subscription": {"plan": "plus"}},
+                {"email": "bad@x.com", "access_token": at},
+            ]
+            acc_file = os.path.join(tmp, "all_accounts.json")
+            with open(acc_file, "w", encoding="utf-8") as f:
+                json.dump({"accounts": accounts}, f)
+            with open(os.path.join(tmp, "account_ip_map.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "accounts": {"ok@x.com": {
+                    "proxy": "http://u-s:p@gw:8000", "label": "http://u:***@gw:8000", "session": "s"}}}, f)
+            q = enqueue_accounts(accounts)
+            approve(q, "ok@x.com", "张三")
+            reject(q, "bad@x.com", "张三", "订阅未生效")
+            save_queue(q, os.path.join(tmp, "review_queue.json"))
+
+            out = _export_for_sub2api(acc_file)
+            self.assertEqual(out, os.path.join(tmp, "sub2api_import.json"))
+            with open(out, encoding="utf-8") as f:
+                data = json.load(f)["data"]
+            self.assertEqual([a["name"] for a in data["accounts"]], ["ok@x.com"])
+            # 忽略核对队列时导出全部
+            _export_for_sub2api(acc_file, include_unreviewed=True)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(len(json.load(f)["data"]["accounts"]), 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_simulate_pipeline_runs_python_side(self):
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "simulate_pipeline.py")
+            proc = subprocess.run(
+                [sys.executable, script, "--skip-go", "--out-dir", tmp],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                cwd=os.path.dirname(script),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            report_path = os.path.join(tmp, "pipeline_report.json")
+            self.assertTrue(os.path.exists(report_path))
+            with open(report_path, encoding="utf-8") as f:
+                report = json.load(f)
+            self.assertTrue(report["ok"])
+            self.assertEqual(len(report["steps"]), 4)
+            self.assertTrue(all(s["ok"] for s in report["steps"]))
+            self.assertTrue(os.path.exists(os.path.join(tmp, "pipeline_report.md")))
+            self.assertTrue(os.path.exists(os.path.join(tmp, "sub2api_import.json")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
